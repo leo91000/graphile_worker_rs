@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/leo91000/graphile_worker_rs/compare/graphile_worker_cli-v0.2.0...graphile_worker_cli-v0.2.1) - 2026-12-03
+
+### Added
+
+- synchronize migration hooks and PostgreSQL connections ([#588](https://github.com/leo91000/graphile_worker_rs/pull/588))
+
 ## [0.2.0](https://github.com/leo91000/graphile_worker_rs/compare/graphile_worker_cli-v0.1.13...graphile_worker_cli-v0.2.0) - 2026-11-23
 
 ### Other
