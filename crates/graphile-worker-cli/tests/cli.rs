@@ -2,7 +2,8 @@ use std::fs;
 use std::process::{Command, Output};
 
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgSslMode};
+use sqlx::{ConnectOptions, PgPool};
 use uuid::Uuid;
 
 fn database_url_for_test_db(source_url: &str, name: &str) -> String {
@@ -71,6 +72,137 @@ fn admin_help_documents_embedded_ui_options() {
     assert!(stdout.contains("GRAPHILE_WORKER_ADMIN_PASSWORD"));
 }
 
+#[test]
+fn migrate_requires_database_configuration() {
+    let output = Command::new(env!("CARGO_BIN_EXE_graphile-worker"))
+        .env_remove("DATABASE_URL")
+        .env_remove("PGDATABASE")
+        .arg("migrate")
+        .output()
+        .expect("run CLI without a database");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("missing database configuration"));
+    assert!(stderr.contains("PGDATABASE"));
+}
+
+#[test]
+fn migrate_reports_invalid_database_url() {
+    let output = command_output(&["--database-url", "postgres://[", "migrate"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid PostgreSQL connection URL"));
+}
+
+fn postgres_env_command(
+    database_url: &str,
+    database_name: &str,
+    options: &PgConnectOptions,
+) -> Command {
+    let mut env_command = Command::new(env!("CARGO_BIN_EXE_graphile-worker"));
+    env_command
+        .env_remove("DATABASE_URL")
+        .env_remove("PGHOSTADDR")
+        .env("PGDATABASE", database_name)
+        .env("PGUSER", options.get_username())
+        .env("PGPORT", options.get_port().to_string())
+        .env(
+            "PGSSLMODE",
+            match options.get_ssl_mode() {
+                PgSslMode::Disable => "disable",
+                PgSslMode::Allow => "allow",
+                PgSslMode::Prefer => "prefer",
+                PgSslMode::Require => "require",
+                PgSslMode::VerifyCa => "verify-ca",
+                PgSslMode::VerifyFull => "verify-full",
+            },
+        );
+    if let Some(socket) = options.get_socket() {
+        env_command.env("PGHOST", socket);
+    } else {
+        env_command.env("PGHOST", options.get_host());
+    }
+    // SQLx 0.9.0 folds hostaddr into host. Newer SQLx versions may retain a
+    // separate address for TCP while using the hostname for TLS. Read it from
+    // the resolved options. Use URL-safe placeholders for the fields we already
+    // transferred, since older SQLx releases format them without escaping.
+    let resolved = options
+        .clone()
+        .username("fixture")
+        .host("localhost")
+        .to_url_lossy();
+    if let Some((_, address)) = resolved.query_pairs().find(|(key, _)| key == "hostaddr") {
+        env_command.env("PGHOSTADDR", address.as_ref());
+    }
+
+    if let Some(settings) = options.get_options() {
+        env_command.env("PGOPTIONS", settings);
+    }
+    if let Some(password) = resolved.password() {
+        let password = percent_encoding::percent_decode_str(password)
+            .decode_utf8()
+            .expect("fixture password should be UTF-8");
+        env_command.env("PGPASSWORD", password.as_ref());
+    }
+    // Retain original TLS inputs, including private roots and client identities.
+    let url = url::Url::parse(database_url).expect("fixture URL should parse");
+    for (key, value) in url.query_pairs() {
+        let variable = match key.as_ref() {
+            "sslrootcert" | "ssl-root-cert" | "ssl-ca" => "PGSSLROOTCERT",
+            "sslcert" | "ssl-cert" => "PGSSLCERT",
+            "sslkey" | "ssl-key" => "PGSSLKEY",
+            _ => continue,
+        };
+        env_command.env(variable, value.as_ref());
+    }
+    env_command
+}
+
+#[test]
+fn cli_fixture_preserves_sqlx_host_precedence() {
+    for query in [
+        "hostaddr=192.0.2.1&host=127.0.0.1",
+        "host=127.0.0.1&hostaddr=192.0.2.1",
+    ] {
+        let url = format!("postgres://fixture@localhost/fixture?{query}");
+        let options: PgConnectOptions = url.parse().unwrap();
+        let command = postgres_env_command(&url, "fixture", &options);
+        let canonical = options.to_url_lossy();
+        let expected_hostaddr = canonical
+            .query_pairs()
+            .find_map(|(key, value)| (key == "hostaddr").then_some(value));
+        let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("PGHOST")),
+            Some(&Some(std::ffi::OsStr::new(options.get_host())))
+        );
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("PGHOSTADDR")),
+            Some(&expected_hostaddr.as_deref().map(std::ffi::OsStr::new))
+        );
+    }
+}
+
+#[test]
+fn cli_fixture_preserves_resolved_credentials_and_startup_options() {
+    let url =
+        "postgres://fixture@localhost/fixture?options=-c%20default_transaction_read_only%3Doff";
+    let resolved: PgConnectOptions = url.parse().unwrap();
+    // Set a resolved password that is absent from the source URL, as with PGPASSFILE.
+    let resolved = resolved.password("p@ss%20 =");
+    let command = postgres_env_command(url, "fixture", &resolved);
+    let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+    assert_eq!(
+        env.get(std::ffi::OsStr::new("PGPASSWORD")),
+        Some(&Some(std::ffi::OsStr::new("p@ss%20 =")))
+    );
+    assert_eq!(
+        env.get(std::ffi::OsStr::new("PGOPTIONS")),
+        Some(&Some(std::ffi::OsStr::new(
+            "-c default_transaction_read_only=off"
+        )))
+    );
+}
+
 /// Exercises CLI job administration and cleans its isolated database across PostgreSQL versions.
 #[tokio::test]
 async fn cli_manages_job_lifecycle_with_database_url_flag() {
@@ -95,11 +227,28 @@ async fn cli_manages_job_lifecycle_with_database_url_flag() {
         .await
         .expect("failed to connect to test database");
 
-    assert_success(command_output(&[
-        "--database-url",
-        &database_url,
-        "migrate",
-    ]));
+    let mut env_command =
+        postgres_env_command(&database_url, &database_name, &test_pool.connect_options());
+    assert_success(
+        env_command
+            .args(["migrate"])
+            .output()
+            .expect("run CLI with PGDATABASE"),
+    );
+    let migrations_before_url_override: i64 =
+        sqlx::query_scalar("select count(*) from graphile_worker.migrations")
+            .fetch_one(&test_pool)
+            .await
+            .expect("PGDATABASE fallback must migrate the isolated database");
+    assert!(migrations_before_url_override > 0);
+
+    assert_success(
+        Command::new(env!("CARGO_BIN_EXE_graphile-worker"))
+            .env("PGDATABASE", "missing_cli_fixture")
+            .args(["--database-url", &database_url, "migrate"])
+            .output()
+            .expect("run CLI with URL overriding PGDATABASE"),
+    );
     let migrated = assert_success(command_output(&[
         "--database-url",
         &database_url,
