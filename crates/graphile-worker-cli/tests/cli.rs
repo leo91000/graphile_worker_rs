@@ -134,18 +134,19 @@ fn postgres_env_command(
         env_command.env("PGHOSTADDR", address.as_ref());
     }
 
-    let url = url::Url::parse(database_url).expect("fixture URL should parse");
-    if let Some(password) = url.password() {
+    if let Some(settings) = options.get_options() {
+        env_command.env("PGOPTIONS", settings);
+    }
+    if let Some(password) = resolved.password() {
         let password = percent_encoding::percent_decode_str(password)
             .decode_utf8()
             .expect("fixture password should be UTF-8");
         env_command.env("PGPASSWORD", password.as_ref());
     }
-    // SQLx applies query options after userinfo and uses the last occurrence.
-    // Transfer them in the same order, including any private TLS material.
+    // Retain original TLS inputs, including private roots and client identities.
+    let url = url::Url::parse(database_url).expect("fixture URL should parse");
     for (key, value) in url.query_pairs() {
         let variable = match key.as_ref() {
-            "password" => "PGPASSWORD",
             "sslrootcert" | "ssl-root-cert" | "ssl-ca" => "PGSSLROOTCERT",
             "sslcert" | "ssl-cert" => "PGSSLCERT",
             "sslkey" | "ssl-key" => "PGSSLKEY",
@@ -179,6 +180,27 @@ fn cli_fixture_preserves_sqlx_host_precedence() {
             Some(&expected_hostaddr.as_deref().map(std::ffi::OsStr::new))
         );
     }
+}
+
+#[test]
+fn cli_fixture_preserves_resolved_credentials_and_startup_options() {
+    let url =
+        "postgres://fixture@localhost/fixture?options=-c%20default_transaction_read_only%3Doff";
+    let resolved: PgConnectOptions = url.parse().unwrap();
+    // Set a resolved password that is absent from the source URL, as with PGPASSFILE.
+    let resolved = resolved.password("p@ss%20 =");
+    let command = postgres_env_command(url, "fixture", &resolved);
+    let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+    assert_eq!(
+        env.get(std::ffi::OsStr::new("PGPASSWORD")),
+        Some(&Some(std::ffi::OsStr::new("p@ss%20 =")))
+    );
+    assert_eq!(
+        env.get(std::ffi::OsStr::new("PGOPTIONS")),
+        Some(&Some(std::ffi::OsStr::new(
+            "-c default_transaction_read_only=off"
+        )))
+    );
 }
 
 /// Exercises CLI job administration and cleans its isolated database across PostgreSQL versions.

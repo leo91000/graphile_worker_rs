@@ -162,3 +162,35 @@ on October 23, 2026. The earlier braces deferral remains closed by withdrawal.
   legacy metadata repair, concurrent fresh installs and pinned-session faults.
 - The admin UI source map offset guard, 14 release-adapter tests, TLS
   dependency isolation and mdBook build passed.
+
+## TLS matrix follow-up
+
+The first TLS 1.2 PR job received `before-reconnect` again where it expected
+`after-reconnect`. Both reconnect regressions send the same initial payload
+with channel names derived independently from the current wall-clock time.
+An equal clock reading allows the parallel fixtures to share a channel.
+The driver contract fixture now uses a process ID and atomic sequence for
+its channels and listener application names. The reconnect assertions, TLS
+verification and production drivers retain their original behavior.
+
+## CLI startup and passfile follow-up
+
+Resolved `PGOPTIONS` and passwords now reach the environment-only child.
+SQLx resolves connection-string settings and passfile credentials before the
+fixture builds the child command. Reusing the resolved password also preserves
+connection-string precedence and avoids a second passfile lookup under a socket
+path. TLS certificate settings still use their original values. The regression
+failed before the change and passed with the correction on SQLx 0.9.0 and 0.9.1,
+including a password with percent-encoded characters and a read-write startup
+override.
+
+The CLI lifecycle also passed against isolated PostgreSQL 18.7 over a Unix
+socket with password authentication. Its only password source was a passfile
+entry for the URL hostname, and its role defaulted to read-only transactions
+until the URL startup override. After the review fixes, `just lint`,
+`just test-docker` and mdBook passed. The Docker suite reported 575 passed
+and seven ignored. The separate local runtime/driver matrix passed for
+Tokio/SQLx, async-std/SQLx, and Tokio/tokio-postgres with 1,462 passing tests
+and 17 ignored across the three configurations. Both TLS protocols passed
+the isolated PostgreSQL 16 driver contract and connector tests with Rustls,
+native TLS, and both features selected together.
