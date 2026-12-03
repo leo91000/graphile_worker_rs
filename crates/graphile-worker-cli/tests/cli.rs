@@ -2,7 +2,8 @@ use std::fs;
 use std::process::{Command, Output};
 
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgSslMode};
+use sqlx::{ConnectOptions, PgPool};
 use uuid::Uuid;
 
 fn database_url_for_test_db(source_url: &str, name: &str) -> String {
@@ -92,6 +93,94 @@ fn migrate_reports_invalid_database_url() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("invalid PostgreSQL connection URL"));
 }
 
+fn postgres_env_command(
+    database_url: &str,
+    database_name: &str,
+    options: &PgConnectOptions,
+) -> Command {
+    let mut env_command = Command::new(env!("CARGO_BIN_EXE_graphile-worker"));
+    env_command
+        .env_remove("DATABASE_URL")
+        .env_remove("PGHOSTADDR")
+        .env("PGDATABASE", database_name)
+        .env("PGUSER", options.get_username())
+        .env("PGPORT", options.get_port().to_string())
+        .env(
+            "PGSSLMODE",
+            match options.get_ssl_mode() {
+                PgSslMode::Disable => "disable",
+                PgSslMode::Allow => "allow",
+                PgSslMode::Prefer => "prefer",
+                PgSslMode::Require => "require",
+                PgSslMode::VerifyCa => "verify-ca",
+                PgSslMode::VerifyFull => "verify-full",
+            },
+        );
+    if let Some(socket) = options.get_socket() {
+        env_command.env("PGHOST", socket);
+    } else {
+        env_command.env("PGHOST", options.get_host());
+    }
+    // SQLx 0.9.0 folds hostaddr into host. Newer SQLx versions may retain a
+    // separate address for TCP while using the hostname for TLS. Read it from
+    // the resolved options. Use URL-safe placeholders for the fields we already
+    // transferred, since older SQLx releases format them without escaping.
+    let resolved = options
+        .clone()
+        .username("fixture")
+        .host("localhost")
+        .to_url_lossy();
+    if let Some((_, address)) = resolved.query_pairs().find(|(key, _)| key == "hostaddr") {
+        env_command.env("PGHOSTADDR", address.as_ref());
+    }
+
+    let url = url::Url::parse(database_url).expect("fixture URL should parse");
+    if let Some(password) = url.password() {
+        let password = percent_encoding::percent_decode_str(password)
+            .decode_utf8()
+            .expect("fixture password should be UTF-8");
+        env_command.env("PGPASSWORD", password.as_ref());
+    }
+    // SQLx applies query options after userinfo and uses the last occurrence.
+    // Transfer them in the same order, including any private TLS material.
+    for (key, value) in url.query_pairs() {
+        let variable = match key.as_ref() {
+            "password" => "PGPASSWORD",
+            "sslrootcert" | "ssl-root-cert" | "ssl-ca" => "PGSSLROOTCERT",
+            "sslcert" | "ssl-cert" => "PGSSLCERT",
+            "sslkey" | "ssl-key" => "PGSSLKEY",
+            _ => continue,
+        };
+        env_command.env(variable, value.as_ref());
+    }
+    env_command
+}
+
+#[test]
+fn cli_fixture_preserves_sqlx_host_precedence() {
+    for query in [
+        "hostaddr=192.0.2.1&host=127.0.0.1",
+        "host=127.0.0.1&hostaddr=192.0.2.1",
+    ] {
+        let url = format!("postgres://fixture@localhost/fixture?{query}");
+        let options: PgConnectOptions = url.parse().unwrap();
+        let command = postgres_env_command(&url, "fixture", &options);
+        let canonical = options.to_url_lossy();
+        let expected_hostaddr = canonical
+            .query_pairs()
+            .find_map(|(key, value)| (key == "hostaddr").then_some(value));
+        let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("PGHOST")),
+            Some(&Some(std::ffi::OsStr::new(options.get_host())))
+        );
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("PGHOSTADDR")),
+            Some(&expected_hostaddr.as_deref().map(std::ffi::OsStr::new))
+        );
+    }
+}
+
 /// Exercises CLI job administration and cleans its isolated database across PostgreSQL versions.
 #[tokio::test]
 async fn cli_manages_job_lifecycle_with_database_url_flag() {
@@ -116,50 +205,8 @@ async fn cli_manages_job_lifecycle_with_database_url_flag() {
         .await
         .expect("failed to connect to test database");
 
-    let mut env_command = Command::new(env!("CARGO_BIN_EXE_graphile-worker"));
-    let options = test_pool.connect_options();
-    env_command
-        .env_remove("DATABASE_URL")
-        .env_remove("PGHOSTADDR")
-        .env("PGDATABASE", &database_name)
-        .env("PGUSER", options.get_username())
-        .env("PGPORT", options.get_port().to_string())
-        .env(
-            "PGSSLMODE",
-            match options.get_ssl_mode() {
-                sqlx::postgres::PgSslMode::Disable => "disable",
-                sqlx::postgres::PgSslMode::Allow => "allow",
-                sqlx::postgres::PgSslMode::Prefer => "prefer",
-                sqlx::postgres::PgSslMode::Require => "require",
-                sqlx::postgres::PgSslMode::VerifyCa => "verify-ca",
-                sqlx::postgres::PgSslMode::VerifyFull => "verify-full",
-            },
-        );
-    if let Some(socket) = options.get_socket() {
-        env_command.env("PGHOST", socket);
-    } else {
-        env_command.env("PGHOST", options.get_host());
-    }
-    let url = url::Url::parse(&database_url).expect("fixture URL should parse");
-    if let Some(password) = url.password() {
-        let password = percent_encoding::percent_decode_str(password)
-            .decode_utf8()
-            .expect("fixture password should be UTF-8");
-        env_command.env("PGPASSWORD", password.as_ref());
-    }
-    // SQLx applies query options after userinfo and uses the last occurrence.
-    // Transfer them in the same order, including any private TLS material.
-    for (key, value) in url.query_pairs() {
-        let variable = match key.as_ref() {
-            "password" => "PGPASSWORD",
-            "hostaddr" => "PGHOSTADDR",
-            "sslrootcert" | "ssl-root-cert" | "ssl-ca" => "PGSSLROOTCERT",
-            "sslcert" | "ssl-cert" => "PGSSLCERT",
-            "sslkey" | "ssl-key" => "PGSSLKEY",
-            _ => continue,
-        };
-        env_command.env(variable, value.as_ref());
-    }
+    let mut env_command =
+        postgres_env_command(&database_url, &database_name, &test_pool.connect_options());
     assert_success(
         env_command
             .args(["migrate"])
