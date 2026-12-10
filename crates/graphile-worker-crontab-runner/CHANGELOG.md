@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.8.1](https://github.com/leo91000/graphile_worker_rs/compare/graphile_worker_crontab_runner-v0.8.0...graphile_worker_crontab_runner-v0.8.1) - 2026-12-10
+
+### Other
+
+- updated the following local packages: graphile_worker_database, graphile_worker_lifecycle_hooks
+
 ## [0.8.0](https://github.com/leo91000/graphile_worker_rs/compare/graphile_worker_crontab_runner-v0.7.14...graphile_worker_crontab_runner-v0.8.0) - 2026-11-23
 
 ### Added
