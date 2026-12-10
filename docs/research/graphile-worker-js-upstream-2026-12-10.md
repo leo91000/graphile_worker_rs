@@ -169,5 +169,9 @@ locks braces 3.0.3 as a development dependency. [Advisory record](https://github
   Python tests, TLS feature isolation, and `git diff --check` also passed.
 - On PostgreSQL 18.7, the focused migration, named-queue, and retirement suites
   passed on async-std/SQLx (35 tests) and Tokio/tokio-postgres (33 tests).
-  Each configuration kept the manual backlog benchmark ignored. The native
-  driver run excludes two SQLx-specific transaction cases.
+  Both runs skipped the manual backlog benchmark. The tokio-postgres run
+  did not include two tests gated on the SQLx feature.
+  `migration_execute_supports_sqlx_transaction` checks migration execution
+  inside a caller-owned SQLx transaction.
+  `running_schema_check_is_bounded_while_waiting_for_a_connection` checks the
+  schema-check deadline with a saturated SQLx pool.
