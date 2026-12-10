@@ -21,8 +21,10 @@ of main. The historical [pre-0.13 ledger](graphile-worker-js-upstream-2026-11-26
 [0.16 ledger](graphile-worker-js-upstream-2026-10-22.md#broadened-published-stable-ledger-v0160v0166),
 and [0.18 ledger](graphile-worker-js-upstream-2026-09-17.md#change-ledger)
 retain their individual dispositions, including the 0.13.1 bridge and the
-tag-only 0.14.0 packaging change. This week's source rechecks emphasize the
-stable patch, the newly landed Rust ports, and the historical coverage limits.
+tag-only 0.14.0 packaging change. A fresh first-parent enumeration matched
+all 524 commit IDs to the five ledger ranges (269, 104, 41, 105, and 5).
+This week's source rechecks emphasize the stable patch, the newly landed Rust
+ports, and the historical coverage limits.
 
 ## Published stable ledger
 
@@ -120,7 +122,9 @@ locks braces 3.0.3 as a development dependency. [Advisory record](https://github
   functions, and shared-schema fixtures for lock contention, partial writes
   and stale-worker recovery. Historical pre-22 rows still require evidence or
   explicit operator selection to distinguish retirement from final attempts.
-  The compatibility guide now names the v0.18.1 limitation.
+  The compatibility guide names the v0.18.1 limitation and requires
+  marker-aware return paths for every worker sharing a retirement-enabled
+  schema, including Rust workers.
 - **Retry and listener policy.** Rust's per-statement retries are opt-in and
   preserve uncertain I/O outcomes for the caller. Cron has its separate
   recoverable-error policy. Batch exits and driver-specific listener
@@ -163,3 +167,7 @@ locks braces 3.0.3 as a development dependency. [Advisory record](https://github
   faults, first-install contention and committed notifications.
 - mdBook 0.4.52, the admin UI source-map regression, the 14 release-adapter
   Python tests, TLS feature isolation, and `git diff --check` also passed.
+- On PostgreSQL 18.7, the focused migration, named-queue, and retirement suites
+  passed on async-std/SQLx (35 tests) and Tokio/tokio-postgres (33 tests).
+  Each configuration kept the manual backlog benchmark ignored. The native
+  driver run excludes two SQLx-specific transaction cases.

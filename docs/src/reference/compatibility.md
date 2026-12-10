@@ -227,10 +227,13 @@ recovery extension is not a claim that Node has identical recovery semantics.
 The Node v0.18.0 and v0.18.1 LocalQueue return code decrements attempts
 without consulting this marker. On a shared revision-22 schema, this can make
 a retired job runnable again. Rust return paths from before revision 22 have
-the same limitation. For deployments that rely on retirement, use workers
-whose job return paths honor the marker, or isolate Node workers in a
-separate schema. The shared `recover_dead_worker_jobs` SQL function honors the
-marker after migration 22.
+the same limitation.
+
+If you rely on retirement, every worker sharing the schema must use a
+marker-aware return path. Use Rust workers with the revision-22 return path
+or a later implementation that honors the marker. Keep these Node releases
+and older Rust workers on a separate schema. The shared
+`recover_dead_worker_jobs` SQL function honors the marker after migration 22.
 
 The marker also records `remove_job` on a locked job and eligible
 `permanently_fail_jobs` operations. Automatic recovery respects those decisions;
