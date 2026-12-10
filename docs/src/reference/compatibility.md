@@ -1,9 +1,9 @@
 # Compatibility
 
 Graphile Worker RS is a Rust implementation of the PostgreSQL-backed job queue
-used by Node Graphile Worker. It is designed to use the same database schema and
-can run side by side with Node workers when both runtimes understand the schema
-revision installed in PostgreSQL.
+used by Node Graphile Worker. The runtimes share a public SQL interface and a
+job format. Sharing a live queue also requires compatible migration, job return,
+and recovery behavior in every deployed worker.
 
 This page focuses on database and operational compatibility. Rust task handler
 code is not portable to Node.js, and Node task functions are not portable to
@@ -33,8 +33,9 @@ on the private tables directly.
 
 ## Coexisting With Node Workers
 
-Rust and Node workers can process jobs from the same schema when they register
-handlers for the same task identifiers and agree on the payload shape.
+For a job to run on either runtime, register its task identifier in both and
+use a payload both can read. The revision-specific restrictions below apply to
+every worker sharing the schema, including those handling different tasks.
 
 For example, a job scheduled through SQL can be picked up by any compatible
 worker that has a handler for `send_email`:
@@ -223,11 +224,16 @@ revision cannot be inferred from the old schema without confusing legitimate
 final attempts. Migration history and existing jobs are preserved. This Rust
 recovery extension is not a claim that Node has identical recovery semantics.
 
-Node v0.18.0's `src/sql/returnJobs.ts` and older Rust return queries do not
-consult this marker. Deploy the updated Rust return paths to obtain this
-protection; sharing the new schema alone does not fix an older worker's local
-queue return behavior. The shared `recover_dead_worker_jobs` SQL function does
-honor the marker after migration 22.
+The Node v0.18.0 and v0.18.1 LocalQueue return code decrements attempts
+without consulting this marker. On a shared revision-22 schema, this can make
+a retired job runnable again. Rust return paths from before revision 22 have
+the same limitation.
+
+If you rely on retirement, every worker sharing the schema must use a
+marker-aware return path. Use Rust workers with the revision-22 return path
+or a later implementation that honors the marker. Keep these Node releases
+and older Rust workers on a separate schema. The shared
+`recover_dead_worker_jobs` SQL function honors the marker after migration 22.
 
 The marker also records `remove_job` on a locked job and eligible
 `permanently_fail_jobs` operations. Automatic recovery respects those decisions;
