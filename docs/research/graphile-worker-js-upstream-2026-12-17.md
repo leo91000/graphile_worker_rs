@@ -201,7 +201,7 @@ gap during driver setup. Revision 23 adds a claim generation and a handoff
 test from revision 22. Existing jobs and migrations are preserved. Tests
 exercise per-job and batched failures after permanent failure and rescheduling
 of a live lock. They also replay a stale write after resetting the attempt and
-reusing the same timestamp. A local TCP relay withholds LISTEN in each driver
+reusing the same timestamp. A local TCP relay withholds the LISTEN response in each driver
 and observes the socket close when the setup future is dropped. The review's
 two documentation findings were addressed by describing acknowledged
 non-empty returns and the mode transitions that emit events.
@@ -221,3 +221,14 @@ focused tests with async-std/SQLx and 55 with Tokio/tokio-postgres, each
 with one manual benchmark ignored. The combined driver database crate
 passed all 27 tests, including the stalled LISTEN fixtures and both-channel
 resubscription. The mdBook build passed.
+
+## TLS fixture follow-up
+
+[Test run 50014421256](https://github.com/leo91000/graphile_worker_rs/actions/runs/50014421256)
+passed PostgreSQL 14–18 and failed both TLS jobs because the original relay
+forced plaintext to inspect the LISTEN request. The TLS-only fixture rejected
+the connection before subscription. The revised relay preserves TLS options
+and the localhost certificate name. A separate PostgreSQL session observes
+the unique LISTEN command in `pg_stat_activity`. The relay withholds the
+response and requires the cancelled client to close the socket. This also
+exercises cancellation after PostgreSQL has accepted the subscription.

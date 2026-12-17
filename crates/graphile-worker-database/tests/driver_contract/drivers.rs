@@ -234,23 +234,27 @@ async fn tokio_postgres_cancels_stalled_listener_setup() {
     .await;
 }
 
-/// Relay startup traffic, then withhold the LISTEN request. A stalled server
-/// cannot acknowledge LISTEN or any cleanup query queued behind it.
-async fn exercise_cancelled_listener(create_database: impl FnOnce(String) -> Database) {
+/// Withhold the server's reply to LISTEN. A separate PostgreSQL session
+/// identifies the request so the relay can pass encrypted traffic unchanged.
+async fn exercise_cancelled_listener(create_database: impl Fn(String) -> Database) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::oneshot;
 
+    let observer = create_database(database_url());
+    let channel = unique_channel("stalled_listener");
+    let listen_sql = format!(
+        "LISTEN {}",
+        graphile_worker_database::escape_identifier(&channel)
+    );
     let mut upstream = url::Url::parse(&database_url()).unwrap();
     let host = upstream.host_str().unwrap().to_string();
     let port = upstream.port().unwrap_or(5432);
-    upstream
-        .query_pairs_mut()
-        .clear()
-        .append_pair("sslmode", "disable");
-
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    upstream.set_host(Some("127.0.0.1")).unwrap();
+    // Keep localhost as the TLS certificate name in the TLS-only CI fixture.
+    if host != "localhost" {
+        upstream.set_host(Some("127.0.0.1")).unwrap();
+    }
     upstream
         .set_port(Some(proxy.local_addr().unwrap().port()))
         .unwrap();
@@ -260,36 +264,34 @@ async fn exercise_cancelled_listener(create_database: impl FnOnce(String) -> Dat
         let server = TcpStream::connect((host.as_str(), port)).await.unwrap();
         let (mut client_read, mut client_write) = client.into_split();
         let (mut server_read, mut server_write) = server.into_split();
-        let relay = async {
-            let mut recent = Vec::new();
+        let relay_responses = async {
             let mut bytes = [0; 4096];
             loop {
-                let read = client_read.read(&mut bytes).await.unwrap();
-                assert_ne!(read, 0, "client closed before reaching LISTEN");
-                recent.extend_from_slice(&bytes[..read]);
-                if recent
-                    .windows(b"LISTEN ".len())
-                    .any(|part| part == b"LISTEN ")
-                {
-                    break;
+                let read = server_read.read(&mut bytes).await.unwrap();
+                assert_ne!(read, 0, "server closed before replying to LISTEN");
+                let row = observer.fetch_one(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE query = $1) AS listening",
+                    vec![DbValue::Text(listen_sql.clone())].into(),
+                ).await.unwrap();
+                if row.try_get::<bool>("listening").unwrap() {
+                    listen_seen.send(()).unwrap();
+                    // Keep the response and socket open until the client disconnects.
+                    std::future::pending::<()>().await;
+                    return;
                 }
-                let tail = recent.len().saturating_sub(b"LISTEN ".len() - 1);
-                recent.drain(..tail);
-                server_write.write_all(&bytes[..read]).await.unwrap();
+                client_write.write_all(&bytes[..read]).await.unwrap();
             }
-            listen_seen.send(()).unwrap();
-            while client_read.read(&mut bytes).await.unwrap() != 0 {}
         };
         tokio::select! {
-            _ = relay => {},
-            result = tokio::io::copy(&mut server_read, &mut client_write) => {
-                panic!("server stopped during the listener test: {result:?}");
+            _ = relay_responses => unreachable!(),
+            result = tokio::io::copy(&mut client_read, &mut server_write) => {
+                result.expect("client relay failed");
             }
         }
     });
 
     let database = create_database(upstream.to_string());
-    let mut listen = Box::pin(database.listen("stalled_listener"));
+    let mut listen = Box::pin(database.listen(&channel));
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
             result = &mut listen => panic!("LISTEN finished before the proxy stalled it: {:?}", result.err()),
