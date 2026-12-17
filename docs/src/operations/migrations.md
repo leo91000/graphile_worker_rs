@@ -15,6 +15,10 @@ use graphile_worker_migrations::migrate;
 migrate(&database, "graphile_worker").await?;
 ```
 
+Pass the raw PostgreSQL schema name. Mixed case, spaces and quoted identifier
+characters are supported. A name containing `$$` conflicts with the SQL
+function body delimiter and is rejected before schema installation.
+
 ## What migrate does
 
 On each run, the migration runner reads:

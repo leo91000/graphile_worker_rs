@@ -4,7 +4,7 @@ use indoc::formatdoc;
 use crate::errors::Result;
 use graphile_worker_job::Job;
 
-use super::shared::{single_job_params, FailJobTables};
+use super::shared::{failure_attempt_guard, single_job_params, FailJobTables};
 
 #[tracing::instrument(skip_all, err, fields(otel.kind="client", db.system="postgresql"))]
 pub async fn fail_job(
@@ -32,6 +32,7 @@ async fn fail_unqueued_job(
     params: Vec<DbValue>,
 ) -> Result<()> {
     let jobs = &tables.jobs;
+    let claim_guard = failure_attempt_guard("$5::int", "$6::text");
     let sql = formatdoc!(
         r#"
             update {jobs} as jobs
@@ -41,7 +42,7 @@ async fn fail_unqueued_job(
                 locked_by = null,
                 locked_at = null,
                 payload = coalesce($4::json, jobs.payload)
-            where id = $1::bigint and locked_by = $3::text;
+            where id = $1::bigint and locked_by = $3::text and {claim_guard};
         "#
     );
 
@@ -55,6 +56,7 @@ async fn fail_queued_job(
     params: Vec<DbValue>,
 ) -> Result<()> {
     let jobs = &tables.jobs;
+    let claim_guard = failure_attempt_guard("$5::int", "$6::text");
     let job_queues = &tables.job_queues;
     let sql = formatdoc!(
         r#"
@@ -66,7 +68,7 @@ async fn fail_queued_job(
                     locked_by = null,
                     locked_at = null,
                     payload = coalesce($4::json, jobs.payload)
-                where id = $1::bigint and locked_by = $3::text
+                where id = $1::bigint and locked_by = $3::text and {claim_guard}
                 returning *
             )
             update {job_queues} as job_queues

@@ -174,3 +174,42 @@ async fn migration_insert_non_clash_error_is_returned() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn migration_rejects_dollar_quote_delimiter_before_schema_install() {
+    with_test_db(|db| async move {
+        let name = "worker$$archive";
+        let result = migrate(&db.database, name).await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("dollar-quote delimiter"),
+            "unexpected migration diagnostic"
+        );
+        let exists: bool =
+            sqlx::query_scalar("select exists(select from pg_namespace where nspname = $1)")
+                .bind(name)
+                .fetch_one(&db.test_pool)
+                .await
+                .unwrap();
+        assert!(!exists);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn migration_supports_quoted_schema_identifiers() {
+    with_test_db(|db| async move {
+        let schema = graphile_worker::Schema::new(r#"Case "worker's" \ archive$"#);
+        migrate(&db.database, &schema).await.unwrap();
+        migrate(&db.database, &schema).await.unwrap();
+        let sql = format!("select count(*) from {}", schema.identifier("migrations"));
+        let count: i64 = helpers::sql::safe_query_scalar(sql)
+            .fetch_one(&db.test_pool)
+            .await
+            .unwrap();
+        assert_eq!(count as usize, GRAPHILE_WORKER_MIGRATIONS.len());
+    })
+    .await;
+}

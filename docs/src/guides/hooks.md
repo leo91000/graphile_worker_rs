@@ -210,6 +210,7 @@ Cron scheduling also has observer hooks:
 | Hook | Context highlights | Type |
 | --- | --- | --- |
 | `CronTick` | `timestamp`, `crontabs` | observer |
+| `CronBackfill` | selected entries and persisted scheduling history | observer |
 | `CronJobScheduled` | `crontab`, `scheduled_at` | observer |
 | `BeforeJobSchedule` | `identifier`, `payload`, `spec` | interceptor |
 
@@ -226,6 +227,10 @@ Local queue hooks observe the in-process queue used by a worker.
 | `LocalQueueRefetchDelayStart` | `worker_id`, `duration`, `threshold`, `abort_threshold` | observer |
 | `LocalQueueRefetchDelayAbort` | `worker_id`, `count`, `abort_threshold` | observer |
 | `LocalQueueRefetchDelayExpired` | `worker_id` | observer |
+
+A successful fetch emits `LocalQueueGetJobsComplete` even if it fetched zero
+jobs. `LocalQueueReturnJobs` observes a return before it completes.
+`LocalQueueSetMode` observes each mode transition.
 
 The local queue mode values are `Starting`, `Polling`, `Waiting`,
 `TtlExpired`, and `Released`.

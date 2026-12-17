@@ -1,10 +1,10 @@
-use graphile_worker_database::{DbExecutorArg, DbValue, Schema};
+use graphile_worker_database::{DbExecutorArg, DbParams, DbValue, Schema};
 use indoc::formatdoc;
 
 use crate::errors::Result;
 use graphile_worker_job::Job;
 
-use super::shared::FailJobTables;
+use super::shared::{failure_attempt_guard, keyed_run_at, FailJobTables};
 
 pub struct FailedJob<'a> {
     pub job: &'a Job,
@@ -24,30 +24,28 @@ pub async fn fail_jobs(
 
     let schema = schema.into();
     let tables = FailJobTables::new(&schema);
-    let job_ids: Vec<i64> = jobs.iter().map(|job| *job.job.id()).collect();
-    let errors: Vec<String> = jobs.iter().map(|job| job.error.to_string()).collect();
+    let params = batch_params(worker_id, jobs);
     let has_queues = jobs.iter().any(|job| job.job.job_queue_id().is_some());
 
     if has_queues {
-        return fail_queued_jobs(&mut executor, &tables, worker_id, job_ids, errors).await;
+        return fail_queued_jobs(&mut executor, &tables, params).await;
     }
 
-    fail_unqueued_jobs(&mut executor, &tables, worker_id, job_ids, errors).await
+    fail_unqueued_jobs(&mut executor, &tables, params).await
 }
 
 async fn fail_unqueued_jobs(
     executor: &mut impl DbExecutorArg,
     tables: &FailJobTables,
-    worker_id: &str,
-    job_ids: Vec<i64>,
-    errors: Vec<String>,
+    params: DbParams,
 ) -> Result<()> {
     let jobs = &tables.jobs;
+    let claim_guard = failure_attempt_guard("input.attempts", "input.keyed_run_at");
     let sql = formatdoc!(
         r#"
             WITH input AS (
                 SELECT *
-                FROM unnest($1::bigint[], $2::text[]) AS input(id, error)
+                FROM unnest($1::bigint[], $2::text[], $4::int[], $5::text[]) AS input(id, error, attempts, keyed_run_at)
             )
             UPDATE {jobs} AS jobs
             SET
@@ -57,13 +55,12 @@ async fn fail_unqueued_jobs(
                 locked_at = NULL
             FROM input
             WHERE jobs.id = input.id
-                AND jobs.locked_by = $3::text;
+                AND jobs.locked_by = $3::text
+                AND {claim_guard};
         "#
     );
 
-    executor
-        .execute(&sql, batch_params(worker_id, job_ids, errors).into())
-        .await?;
+    executor.execute(&sql, params).await?;
 
     Ok(())
 }
@@ -71,17 +68,16 @@ async fn fail_unqueued_jobs(
 async fn fail_queued_jobs(
     executor: &mut impl DbExecutorArg,
     tables: &FailJobTables,
-    worker_id: &str,
-    job_ids: Vec<i64>,
-    errors: Vec<String>,
+    params: DbParams,
 ) -> Result<()> {
     let jobs = &tables.jobs;
+    let claim_guard = failure_attempt_guard("input.attempts", "input.keyed_run_at");
     let job_queues = &tables.job_queues;
     let sql = formatdoc!(
         r#"
             WITH input AS (
                 SELECT *
-                FROM unnest($1::bigint[], $2::text[]) AS input(id, error)
+                FROM unnest($1::bigint[], $2::text[], $4::int[], $5::text[]) AS input(id, error, attempts, keyed_run_at)
             ), j AS (
                 UPDATE {jobs} AS jobs
                 SET
@@ -92,6 +88,7 @@ async fn fail_queued_jobs(
                 FROM input
                 WHERE jobs.id = input.id
                     AND jobs.locked_by = $3::text
+                    AND {claim_guard}
                 RETURNING jobs.job_queue_id
             )
             UPDATE {job_queues} AS job_queues
@@ -102,17 +99,22 @@ async fn fail_queued_jobs(
         "#
     );
 
-    executor
-        .execute(&sql, batch_params(worker_id, job_ids, errors).into())
-        .await?;
+    executor.execute(&sql, params).await?;
 
     Ok(())
 }
 
-fn batch_params(worker_id: &str, job_ids: Vec<i64>, errors: Vec<String>) -> Vec<DbValue> {
+fn batch_params(worker_id: &str, jobs: &[FailedJob<'_>]) -> DbParams {
     vec![
-        DbValue::I64Array(job_ids),
-        DbValue::TextArray(errors),
+        DbValue::I64Array(jobs.iter().map(|job| *job.job.id()).collect()),
+        DbValue::TextArray(jobs.iter().map(|job| job.error.to_string()).collect()),
         DbValue::Text(worker_id.to_string()),
+        DbValue::I32Array(
+            jobs.iter()
+                .map(|job| i32::from(*job.job.attempts()))
+                .collect(),
+        ),
+        DbValue::TextArray(jobs.iter().map(|job| keyed_run_at(job.job)).collect()),
     ]
+    .into()
 }

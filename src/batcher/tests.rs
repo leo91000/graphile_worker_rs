@@ -576,36 +576,39 @@ async fn failure_batch_fallback_preserves_partial_persistence() {
     for has_queue in [false, true] {
         let schema = setup_schema(&pg_pool, "failure_partial").await;
         let utils = crate::worker_utils::client::WorkerUtils::new(pg_pool.clone(), schema.clone());
-        let mut jobs = Vec::new();
         for poison in [true, false] {
-            jobs.push(
-                utils
-                    .add_raw_job(
-                        "failure_partial_job",
-                        serde_json::json!({"poison": poison}),
-                        crate::JobSpec {
-                            queue_name: has_queue.then(|| format!("failure_partial_{poison}")),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .unwrap(),
-            );
+            utils
+                .add_raw_job(
+                    "failure_partial_job",
+                    serde_json::json!({"poison": poison}),
+                    crate::JobSpec {
+                        queue_name: has_queue.then(|| format!("failure_partial_{poison}")),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
         }
-        safe_query(format!(
-            "UPDATE {schema}._private_jobs SET locked_by='worker', locked_at=now(), attempts=1"
-        ))
-        .execute(&pg_pool)
+        let tasks = graphile_worker_queries::task_identifiers::get_tasks_details(
+            &pg_pool,
+            &schema,
+            vec!["failure_partial_job".into()],
+        )
         .await
         .unwrap();
-        if has_queue {
-            safe_query(format!(
-                "UPDATE {schema}._private_job_queues SET locked_by='worker', locked_at=now()"
-            ))
-            .execute(&pg_pool)
-            .await
-            .unwrap();
-        }
+        let jobs = graphile_worker_queries::batch_get_jobs::batch_get_jobs(
+            &pg_pool,
+            &tasks,
+            &schema,
+            "worker",
+            &[],
+            2,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs.iter().all(|job| *job.attempts() == 1));
         safe_query(format!("CREATE SEQUENCE {schema}.rejected_updates"))
             .execute(&pg_pool)
             .await
@@ -661,8 +664,8 @@ async fn failure_batch_fallback_preserves_partial_persistence() {
             1,
             "only persisted failure emits a hook"
         );
-        for (i, job) in jobs.iter().enumerate() {
-            let persisted = i == 1;
+        for job in &jobs {
+            let persisted = job.payload()["poison"] == false;
             let row: (Option<String>, Option<String>, bool) = safe_query_as(format!(
                 "SELECT last_error,locked_by,locked_at IS NOT NULL FROM {schema}._private_jobs WHERE id=$1"
             )).bind(job.id()).fetch_one(&pg_pool).await.unwrap();

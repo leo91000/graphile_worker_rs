@@ -77,7 +77,7 @@ async fn replaced_locked_jobs_stay_retired_and_release_their_queues() {
         for queue in [None, Some("serial".to_owned())] {
             helpers::with_test_db(move |db| async move {
                 db.worker_utils().migrate().await.unwrap();
-                let spec = JobSpec { queue_name: queue.clone(), job_key: Some("key".into()), max_attempts: Some(1), ..Default::default() };
+                let spec = JobSpec { queue_name: queue.clone(), job_key: Some("key".into()), max_attempts: Some(3), ..Default::default() };
                 db.add_job("task", json!({"old": true}), spec.clone()).await;
                 let tasks = get_tasks_details(&db.database, "graphile_worker", vec!["task".into()]).await.unwrap();
                 let old = get_job(&db.database, &tasks, "graphile_worker", "owner", &[], None).await.unwrap().unwrap();
@@ -85,10 +85,12 @@ async fn replaced_locked_jobs_stay_retired_and_release_their_queues() {
                 let rows = db.get_jobs().await;
                 let retired = rows.iter().find(|row| row.id == *old.id()).unwrap();
                 assert_eq!(retired.locked_by.as_deref(), Some("owner"), "replacement must preserve ownership until release");
+                assert_eq!((*old.attempts(), retired.attempts), (1, 3));
                 if queue.is_some() {
                     assert!(get_job(&db.database, &tasks, "graphile_worker", "other", &[], None).await.unwrap().is_none());
                 }
                 release(&db, &old, mode).await;
+                assert!(db.get_jobs().await.iter().all(|row| row.locked_by.is_none()), "{mode} must release ownership");
                 let next = get_job(&db.database, &tasks, "graphile_worker", "other", &[], None).await.unwrap().unwrap();
                 assert_eq!(next.payload(), &json!({"new": true}), "obsolete payload revived by {mode}");
                 complete_job(&db.database, &next, "other", "graphile_worker").await.unwrap();
@@ -99,7 +101,7 @@ async fn replaced_locked_jobs_stay_retired_and_release_their_queues() {
                 assert_eq!(markers, i64::from(mode != "complete"), "completion must cascade marker deletion");
                 if mode != "complete" {
                     // Explicit administrative rescheduling may revive the old job.
-                    sqlx::query("select graphile_worker.reschedule_jobs(array[$1]::bigint[], attempts => 0, run_at => now())")
+                    sqlx::query("select graphile_worker.reschedule_jobs(array[$1]::bigint[], attempts => 2, run_at => now())")
                         .bind(*old.id()).execute(&db.test_pool).await.unwrap();
                     let revived = get_job(&db.database, &tasks, "graphile_worker", "owner", &[], None).await.unwrap().unwrap();
                     release(&db, &revived, "sweep").await;

@@ -21,6 +21,7 @@ impl MigrationExecuteExt for GraphileWorkerMigration {
         S: Into<Schema> + 'a,
     {
         let schema = schema.into();
+        validate_migration_schema(&schema)?;
         for stmt in self.stmts {
             let stmt = stmt.replace(":GRAPHILE_WORKER_SCHEMA", schema.escaped());
             executor.execute(&stmt, DbParams::new()).await?;
@@ -28,4 +29,16 @@ impl MigrationExecuteExt for GraphileWorkerMigration {
 
         Ok(())
     }
+}
+
+// Packaged SQL interpolates schema identifiers inside $$-quoted function bodies.
+// Identifier escaping protects PostgreSQL identifiers but cannot escape an outer
+// dollar-quoted string.
+pub(crate) fn validate_migration_schema(schema: &Schema) -> Result<(), DbError> {
+    if schema.escaped().contains("$$") {
+        return Err(DbError::new(
+            "migration schema name contains the $$ dollar-quote delimiter",
+        ));
+    }
+    Ok(())
 }

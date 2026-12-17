@@ -21,6 +21,8 @@ pub trait DatabaseDriver: DbExecutor + fmt::Debug + Any {
         })
     }
 
+    /// Subscribes to a channel. The worker may drop the future during shutdown,
+    /// so resources acquired during setup must be released on cancellation.
     fn listen<'a>(
         &'a self,
         channel: &'a str,
@@ -28,7 +30,7 @@ pub trait DatabaseDriver: DbExecutor + fmt::Debug + Any {
 
     /// Listen on a primary channel and, where supported, additional channels
     /// on the same connection. Single-channel drivers retain their primary
-    /// subscription by default.
+    /// subscription by default. Like `listen`, setup may be cancelled.
     fn listen_with_channels<'a>(
         &'a self,
         primary: &'a str,

@@ -35,7 +35,7 @@ impl TaskHandler for RetryJob {
 }
 
 /// Faults both claims and outcomes twice, then requires one execution and one hook.
-async fn check_transient_outcome(fail: bool, has_queue: bool) {
+async fn check_transient_outcome(fail: bool, has_queue: bool, outcome_code: &'static str) {
     helpers::with_test_db(move |db| async move {
         let completed = Arc::new(AtomicUsize::new(0));
         let failed = Arc::new(AtomicUsize::new(0));
@@ -51,7 +51,7 @@ async fn check_transient_outcome(fail: bool, has_queue: bool) {
         let event = if fail {
             "UPDATE ON graphile_worker._private_jobs FOR EACH ROW WHEN (OLD.locked_by IS NOT NULL AND NEW.locked_by IS NULL)"
         } else { "DELETE ON graphile_worker._private_jobs FOR EACH ROW" };
-        helpers::sql::safe_query(format!("CREATE TRIGGER transient_outcome BEFORE {event} EXECUTE FUNCTION graphile_worker.transient_outcome()"))
+        helpers::sql::safe_query(format!("CREATE TRIGGER transient_outcome BEFORE {event} EXECUTE FUNCTION graphile_worker.transient_outcome('{outcome_code}')"))
             .execute(&db.test_pool).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), worker.run_once()).await.expect("bounded retries must finish").unwrap();
         assert_eq!(completed.load(Ordering::SeqCst), usize::from(!fail));
@@ -76,22 +76,28 @@ async fn check_transient_outcome(fail: bool, has_queue: bool) {
 /// Unnamed completion retries server-aborted statements without rerunning the task.
 #[tokio::test]
 async fn unnamed_completion_retries() {
-    check_transient_outcome(false, false).await;
+    check_transient_outcome(false, false, "40P01").await;
 }
 /// Named completion releases the queue only after persistence succeeds.
 #[tokio::test]
 async fn named_completion_retries() {
-    check_transient_outcome(false, true).await;
+    check_transient_outcome(false, true, "40P01").await;
 }
 /// Unnamed failure keeps its consumed attempt and emits one persisted failure hook.
 #[tokio::test]
 async fn unnamed_failure_retries() {
-    check_transient_outcome(true, false).await;
+    check_transient_outcome(true, false, "40P01").await;
 }
 /// Named failure retries claim and persistence while preserving queue ownership.
 #[tokio::test]
 async fn named_failure_retries() {
-    check_transient_outcome(true, true).await;
+    check_transient_outcome(true, true, "40P01").await;
+}
+
+/// A lock timeout rolls back the failure update before the pooled retry.
+#[tokio::test]
+async fn named_failure_retries_a_lock_timeout() {
+    check_transient_outcome(true, true, "55P03").await;
 }
 
 /// A caller-owned aborted transaction is returned intact for whole-transaction recovery.

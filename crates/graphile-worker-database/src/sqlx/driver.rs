@@ -128,7 +128,7 @@ impl DatabaseDriver for SqlxDatabase {
     }
 }
 
-/// Pool acquisition happens before execution, so these faults are safe to retry.
+/// Acquisition faults happened before sending the caller's SQL.
 pub(crate) fn acquisition_error(error: sqlx::Error) -> DbError {
     let code = if matches!(error, sqlx::Error::PoolTimedOut) {
         Some("ETIMEDOUT")
@@ -137,6 +137,6 @@ pub(crate) fn acquisition_error(error: sqlx::Error) -> DbError {
     };
     match code {
         Some(code) => DbError::connection_failure(error.to_string(), code),
-        None => error.into(),
+        None => DbError::from(error).at_pool_acquisition(),
     }
 }

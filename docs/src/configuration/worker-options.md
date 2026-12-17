@@ -89,7 +89,9 @@ Important core methods:
   time. If it is not set, the worker uses the number of logical CPUs. Passing
   `0` panics.
 - `poll_interval(duration)` controls fallback polling for new or future jobs.
-  The default is one second.
+  The default is one second. Shorter intervals can start due jobs sooner when
+  there is no notification, at the cost of more database polls. A timer tick
+  does not replace a batch already held by a Local Queue.
 - `use_notification_delivery(value)` controls whether the worker listens for
   PostgreSQL `NOTIFY` wakeups. The default is `true`; set it to `false` to use
   polling only. Notifications are treated as coalesced wakeup hints; when all
@@ -354,11 +356,16 @@ let options = WorkerOptions::default()
 ```
 
 `SqlRetryPolicy::default()` allows 100 total attempts. Serialization failures
-and deadlocks start at 50ms and cap at 5s; unavailable connections start at 3s
-and cap at 120s. Delays multiply by 1.5 per failure, then by random jitter
-between 0.5 and 1.5 after capping.
-Only connection failures proven to occur before SQL execution are retried.
-Unknown execution outcomes and other SQL errors propagate immediately.
+and deadlocks start at 50ms and cap at 5s. PostgreSQL lock-unavailable errors
+also start at 50ms, with a cap of 120s. Connection refusal, reset, timeout and
+unreachable addresses are retryable during pool acquisition. Explicit server
+connection-establishment, connection-limit and startup errors are also
+retryable. These delays start at 3s and cap at 120s. Administrative shutdown,
+crash shutdown and idle-session timeout codes are retried only when received
+during acquisition. Idle-session timeout starts at 50ms and caps at 5s.
+Delays multiply by 1.5 per failure and use 0.5–1.5 jitter after capping.
+Execution-time disconnects with an uncertain commit outcome propagate to the
+caller.
 Transactions, commits, raw pool access and LISTEN are excluded. Retry entire
 caller-managed transactions in application code. A custom driver must use
 autocommit before enabling retries. The policy applies to the worker's utility
