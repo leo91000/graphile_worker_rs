@@ -69,6 +69,8 @@ impl DbError {
                 match error.kind() {
                     std::io::ErrorKind::ConnectionRefused => return Some("ECONNREFUSED"),
                     std::io::ErrorKind::ConnectionReset => return Some("ECONNRESET"),
+                    std::io::ErrorKind::BrokenPipe => return Some("EPIPE"),
+                    std::io::ErrorKind::UnexpectedEof => return Some("EOF"),
                     std::io::ErrorKind::NetworkUnreachable => return Some("ENETUNREACH"),
                     std::io::ErrorKind::HostUnreachable => return Some("EHOSTUNREACH"),
                     std::io::ErrorKind::TimedOut => return Some("ETIMEDOUT"),

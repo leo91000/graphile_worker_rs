@@ -357,8 +357,9 @@ let options = WorkerOptions::default()
 
 `SqlRetryPolicy::default()` allows 100 total attempts. Serialization failures
 and deadlocks start at 50ms and cap at 5s. PostgreSQL lock-unavailable errors
-also start at 50ms, with a cap of 120s. Connection refusal, reset, timeout and
-unreachable addresses are retryable during pool acquisition. Explicit server
+also start at 50ms, with a cap of 120s. Connection refusal, reset, timeout,
+broken pipes, unexpected end of stream and unreachable addresses are retryable
+during pool acquisition. Explicit server
 connection-establishment, connection-limit and startup errors are also
 retryable. These delays start at 3s and cap at 120s. Administrative shutdown,
 crash shutdown and idle-session timeout codes are retried only when received

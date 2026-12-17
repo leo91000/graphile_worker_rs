@@ -2,8 +2,8 @@ use graphile_worker_database::{Database, Schema};
 use tracing::error;
 
 use graphile_worker_queries::errors::Result;
-use graphile_worker_queries::fail_job::batch::{fail_jobs, FailedJob};
-use graphile_worker_queries::fail_job::single::fail_job;
+use graphile_worker_queries::fail_job::batch::{fail_jobs_with_results, FailedJob};
+use graphile_worker_queries::fail_job::single::fail_job_if_owned;
 
 use super::FailureRequest;
 
@@ -32,23 +32,20 @@ pub(super) async fn persist_failure_batch(
         })
         .collect();
 
-    if let Err(error) = fail_jobs(database, &failed_jobs, schema, worker_id).await {
-        error!(?error, batch_size = batch.len(), "Failed to fail jobs");
-
-        let mut persisted = Vec::with_capacity(batch.len());
-        for req in batch {
-            persisted.push(
-                fail_job_direct(req, database, schema, worker_id)
-                    .await
-                    .is_ok(),
-            );
-        }
-        return FailureBatchResult { persisted };
+    match fail_jobs_with_results(database, &failed_jobs, schema, worker_id).await {
+        Ok(persisted) => return FailureBatchResult { persisted },
+        Err(error) => error!(?error, batch_size = batch.len(), "Failed to fail jobs"),
     }
 
-    FailureBatchResult {
-        persisted: vec![true; batch.len()],
+    let mut persisted = Vec::with_capacity(batch.len());
+    for req in batch {
+        persisted.push(
+            fail_job_direct(req, database, schema, worker_id)
+                .await
+                .unwrap_or(false),
+        );
     }
+    FailureBatchResult { persisted }
 }
 
 /// Persists one failure while preserving the original database error for callers.
@@ -57,15 +54,10 @@ pub(super) async fn fail_job_direct(
     database: &Database,
     schema: &Schema,
     worker_id: &str,
-) -> Result<()> {
-    if let Err(error) = fail_job(database, &req.job, schema, worker_id, &req.error, None).await {
-        error!(
-            ?error,
-            job_id = ?req.job.id(),
-            "Failed to fail job directly"
-        );
-        return Err(error);
-    }
-
-    Ok(())
+) -> Result<bool> {
+    fail_job_if_owned(database, &req.job, schema, worker_id, &req.error, None)
+        .await
+        .inspect_err(|error| {
+            error!(?error, job_id = ?req.job.id(), "Failed to fail job directly");
+        })
 }

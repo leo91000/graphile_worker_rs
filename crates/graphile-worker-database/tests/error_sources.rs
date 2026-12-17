@@ -70,11 +70,16 @@ impl AsyncWrite for FailingTransport {
 
 /// Only acquisition failures are retryable; both paths retain the native I/O cause.
 #[tokio::test]
-async fn io_sources_survive_conversion_without_changing_retry_classification() {
+async fn io_sources_preserve_native_causes_and_classify_only_acquisition_failures() {
     for (kind, code) in [
         (io::ErrorKind::HostUnreachable, Some("EHOSTUNREACH")),
         (io::ErrorKind::TimedOut, Some("ETIMEDOUT")),
-        (io::ErrorKind::ConnectionReset, None),
+        (io::ErrorKind::ConnectionReset, Some("ECONNRESET")),
+        (io::ErrorKind::ConnectionRefused, Some("ECONNREFUSED")),
+        (io::ErrorKind::NetworkUnreachable, Some("ENETUNREACH")),
+        (io::ErrorKind::BrokenPipe, Some("EPIPE")),
+        (io::ErrorKind::UnexpectedEof, Some("EOF")),
+        (io::ErrorKind::PermissionDenied, None),
     ] {
         for acquisition in [false, true] {
             let mut config = tokio_postgres::Config::new();

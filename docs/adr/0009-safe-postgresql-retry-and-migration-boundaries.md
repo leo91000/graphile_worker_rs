@@ -24,7 +24,11 @@ The same owner may release that exhausted row after the key is cleared when
 the scheduled time still matches the keyed claim. An earlier failure already
 moved that time forward before another attempt could claim the job. The
 named-queue statement releases its queue only from rows changed by the guarded
-update in the same statement. An attempt number is a guard against ordinary reclaim after
+update in the same statement. The worker emits hooks and wakeups only for
+persisted failures. Batched SQL returns the input positions of changed rows
+so a skipped request in a mixed batch cannot produce either side effect.
+
+An attempt number is a guard against ordinary reclaim after
 failure. Administrative attempt resets and explicit job returns can reuse an
 attempt number, so it is insufficient as a general claim identifier. Existing
 Local Queue return coordination continues to cover its own retries.

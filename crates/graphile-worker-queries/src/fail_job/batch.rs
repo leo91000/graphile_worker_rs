@@ -1,4 +1,4 @@
-use graphile_worker_database::{DbExecutorArg, DbParams, DbValue, Schema};
+use graphile_worker_database::{DbExecutorArg, DbParams, DbRow, DbValue, Schema};
 use indoc::formatdoc;
 
 use crate::errors::Result;
@@ -11,97 +11,88 @@ pub struct FailedJob<'a> {
     pub error: &'a str,
 }
 
-#[tracing::instrument(skip_all, err, fields(otel.kind="client", db.system="postgresql"))]
+/// Persists failure outcomes for the claims still owned by this worker.
 pub async fn fail_jobs(
-    mut executor: impl DbExecutorArg,
+    executor: impl DbExecutorArg,
     jobs: &[FailedJob<'_>],
     schema: impl Into<Schema>,
     worker_id: &str,
 ) -> Result<()> {
-    if jobs.is_empty() {
-        return Ok(());
-    }
-
-    let schema = schema.into();
-    let tables = FailJobTables::new(&schema);
-    let params = batch_params(worker_id, jobs);
-    let has_queues = jobs.iter().any(|job| job.job.job_queue_id().is_some());
-
-    if has_queues {
-        return fail_queued_jobs(&mut executor, &tables, params).await;
-    }
-
-    fail_unqueued_jobs(&mut executor, &tables, params).await
-}
-
-async fn fail_unqueued_jobs(
-    executor: &mut impl DbExecutorArg,
-    tables: &FailJobTables,
-    params: DbParams,
-) -> Result<()> {
-    let jobs = &tables.jobs;
-    let claim_guard = failure_attempt_guard("input.attempts", "input.keyed_run_at");
-    let sql = formatdoc!(
-        r#"
-            WITH input AS (
-                SELECT *
-                FROM unnest($1::bigint[], $2::text[], $4::int[], $5::text[]) AS input(id, error, attempts, keyed_run_at)
-            )
-            UPDATE {jobs} AS jobs
-            SET
-                last_error = input.error,
-                run_at = greatest(now(), jobs.run_at) + (exp(least(jobs.attempts, 10)) * interval '1 second'),
-                locked_by = NULL,
-                locked_at = NULL
-            FROM input
-            WHERE jobs.id = input.id
-                AND jobs.locked_by = $3::text
-                AND {claim_guard};
-        "#
-    );
-
-    executor.execute(&sql, params).await?;
-
+    fail_jobs_with_results(executor, jobs, schema, worker_id).await?;
     Ok(())
 }
 
-async fn fail_queued_jobs(
-    executor: &mut impl DbExecutorArg,
-    tables: &FailJobTables,
-    params: DbParams,
-) -> Result<()> {
-    let jobs = &tables.jobs;
+/// Returns one flag per request, in input order. Stale requests and duplicate
+/// inputs that did not update a row have a false flag.
+#[tracing::instrument(skip_all, err, fields(otel.kind="client", db.system="postgresql"))]
+pub async fn fail_jobs_with_results(
+    mut executor: impl DbExecutorArg,
+    jobs: &[FailedJob<'_>],
+    schema: impl Into<Schema>,
+    worker_id: &str,
+) -> Result<Vec<bool>> {
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let tables = FailJobTables::new(&schema.into());
+    let queue_release = if jobs.iter().any(|job| job.job.job_queue_id().is_some()) {
+        formatdoc!(
+            r#"
+                , released AS (
+                    UPDATE {queues} AS queues
+                    SET locked_by = NULL, locked_at = NULL
+                    FROM failed
+                    WHERE queues.id = failed.job_queue_id AND queues.locked_by = $3::text
+                )
+            "#,
+            queues = tables.job_queues,
+        )
+    } else {
+        String::new()
+    };
     let claim_guard = failure_attempt_guard("input.attempts", "input.keyed_run_at");
-    let job_queues = &tables.job_queues;
     let sql = formatdoc!(
         r#"
-            WITH input AS (
-                SELECT *
-                FROM unnest($1::bigint[], $2::text[], $4::int[], $5::text[]) AS input(id, error, attempts, keyed_run_at)
-            ), j AS (
-                UPDATE {jobs} AS jobs
+            WITH failed AS (
+                UPDATE {jobs_table} AS jobs
                 SET
                     last_error = input.error,
                     run_at = greatest(now(), jobs.run_at) + (exp(least(jobs.attempts, 10)) * interval '1 second'),
                     locked_by = NULL,
                     locked_at = NULL
-                FROM input
+                FROM unnest($1::bigint[], $2::text[], $4::int[], $5::text[])
+                    WITH ORDINALITY AS input(id, error, attempts, keyed_run_at, ordinal)
                 WHERE jobs.id = input.id
                     AND jobs.locked_by = $3::text
                     AND {claim_guard}
-                RETURNING jobs.job_queue_id
+                RETURNING jobs.job_queue_id, input.ordinal
             )
-            UPDATE {job_queues} AS job_queues
-            SET locked_by = NULL, locked_at = NULL
-            FROM j
-            WHERE job_queues.id = j.job_queue_id
-                AND job_queues.locked_by = $3::text;
-        "#
+            {queue_release}
+            SELECT ordinal - 1 AS request_index FROM failed
+        "#,
+        jobs_table = tables.jobs,
     );
 
-    executor.execute(&sql, params).await?;
+    let rows = executor
+        .fetch_all(&sql, batch_params(worker_id, jobs))
+        .await?;
+    persisted_requests(rows, jobs.len())
+}
 
-    Ok(())
+fn persisted_requests(rows: Vec<DbRow>, count: usize) -> Result<Vec<bool>> {
+    let mut persisted = vec![false; count];
+    for row in rows {
+        let index: i64 = row.try_get("request_index")?;
+        let flag = usize::try_from(index)
+            .ok()
+            .and_then(|index| persisted.get_mut(index))
+            .ok_or_else(|| {
+                graphile_worker_database::DbError::new("invalid failure batch request index")
+            })?;
+        *flag = true;
+    }
+    Ok(persisted)
 }
 
 fn batch_params(worker_id: &str, jobs: &[FailedJob<'_>]) -> DbParams {
@@ -117,4 +108,25 @@ fn batch_params(worker_id: &str, jobs: &[FailedJob<'_>]) -> DbParams {
         DbValue::TextArray(jobs.iter().map(|job| keyed_run_at(job.job)).collect()),
     ]
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use graphile_worker_database::DbCell;
+
+    #[test]
+    fn persisted_flags_follow_input_positions_and_reject_invalid_indices() {
+        let row = |index| DbRow::new([("request_index".into(), DbCell::I64(index))].into());
+        assert_eq!(
+            persisted_requests(vec![row(2), row(0)], 3).unwrap(),
+            [true, false, true]
+        );
+        for index in [-1, 3] {
+            let error = persisted_requests(vec![row(index)], 3).unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("invalid failure batch request index"));
+        }
+    }
 }

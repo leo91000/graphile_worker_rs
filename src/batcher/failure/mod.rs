@@ -75,7 +75,9 @@ impl FailureBatcher {
         if let Err(e) = self.tx.send(req).await {
             warn!("Batcher closed, failing job directly");
             let req = e.0;
-            fail_job_direct(&req, &self.database, &self.schema, &self.worker_id).await?;
+            if !fail_job_direct(&req, &self.database, &self.schema, &self.worker_id).await? {
+                return Ok(());
+            }
             if req.job.job_queue_id().is_some() {
                 self.queue_wakeup.wake(1);
             }

@@ -61,7 +61,7 @@ impl SqlRetryPolicy {
             "08001" | "53300" | "57P03" => (3000.0, 120_000.0),
             "57P05" if error.is_connection_failure() => (50.0, 5_000.0),
             "57P01" | "57P02" | "ECONNREFUSED" | "ECONNRESET" | "EHOSTUNREACH" | "ENETUNREACH"
-            | "ETIMEDOUT"
+            | "EPIPE" | "EOF" | "ETIMEDOUT"
                 if error.is_connection_failure() =>
             {
                 (3000.0, 120_000.0)

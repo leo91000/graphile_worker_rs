@@ -70,3 +70,27 @@ pub(super) fn keyed_run_at(job: &Job) -> String {
         u8::from(month)
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::macros::datetime;
+
+    #[test]
+    fn keyed_schedule_uses_postgres_utc_and_bc_spelling() {
+        let job = Job::builder()
+            .key("key".into())
+            .run_at(datetime!(0001-01-01 00:01:02.345678 +01:00))
+            .build();
+        assert_eq!(keyed_run_at(&job), "0001-12-31 23:01:02.345678+00 BC");
+    }
+
+    #[test]
+    fn out_of_range_schedule_disables_the_retirement_exception() {
+        let job = Job::builder()
+            .key("key".into())
+            .run_at(datetime!(+999999-12-31 23:59 -01:00))
+            .build();
+        assert!(keyed_run_at(&job).is_empty());
+    }
+}

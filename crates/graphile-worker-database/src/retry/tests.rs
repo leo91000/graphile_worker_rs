@@ -154,6 +154,8 @@ async fn connection_retries_require_known_pre_execution_failure() {
         DbError::with_code("crash", "57P02").at_pool_acquisition(),
         DbError::connection_failure("connection refused", "ECONNREFUSED"),
         DbError::connection_failure("connection reset", "ECONNRESET"),
+        DbError::connection_failure("broken pipe", "EPIPE"),
+        DbError::connection_failure("unexpected end of stream", "EOF"),
         DbError::connection_failure("network unreachable", "ENETUNREACH"),
         DbError::connection_failure("unreachable", "EHOSTUNREACH"),
         DbError::connection_failure("timeout", "ETIMEDOUT"),
@@ -176,6 +178,7 @@ async fn connection_retries_require_known_pre_execution_failure() {
         DbError::with_code("idle close after sending", "57P05"),
         DbError::with_code("reset after sending", "ECONNRESET"),
         DbError::with_code("broken pipe after sending", "EPIPE"),
+        DbError::with_code("end of stream after sending", "EOF"),
         DbError::with_code("unknown unreachable", "EHOSTUNREACH"),
         DbError::with_code("syntax", "42601"),
         DbError::with_code("unique", "23505"),
@@ -257,6 +260,15 @@ fn acquisition_classification_keeps_ambiguous_execution_errors_unmarked() {
         )),
         Some("ENETUNREACH")
     );
+    for (kind, code) in [
+        (std::io::ErrorKind::BrokenPipe, "EPIPE"),
+        (std::io::ErrorKind::UnexpectedEof, "EOF"),
+    ] {
+        assert_eq!(
+            DbError::connection_io_code(&std::io::Error::from(kind)),
+            Some(code)
+        );
+    }
     #[cfg(feature = "driver-sqlx")]
     {
         let error = crate::sqlx::driver::acquisition_error(::sqlx::Error::PoolTimedOut);

@@ -19,7 +19,10 @@ older [pre-0.13 ledger](graphile-worker-js-upstream-2026-11-26.md#historical-pub
 [later historical ledger](graphile-worker-js-upstream-2026-11-19.md#historical-published-stable-ledger),
 [0.16 ledger](graphile-worker-js-upstream-2026-10-22.md#broadened-published-stable-ledger-v0160v0166)
 and [0.18 ledger](graphile-worker-js-upstream-2026-09-17.md#change-ledger)
-cover the prior reconstructed history. The upstream `0.13.x`, `0.15.x` and
+cover the prior reconstructed history. All 524 first-parent commit IDs through
+the previous checkpoint occur in the prior reports. The weekly ledger below
+accounts for all 86 additional commits, including 16 on the first-parent
+line. The upstream `0.13.x`, `0.15.x` and
 `0.17.x` maintenance tips remain ancestors of main. This week's ledger groups
 each side commit under the first-parent change that introduced it.
 
@@ -48,7 +51,7 @@ retains its 15 commit dispositions. Current Rust source rechecks follow.
 | [`85cfa17`](https://github.com/graphile/worker/commit/85cfa176e870ce7b3cc7786f42dd750423202800) | Documents the additional TypeScript file extensions in the Node loader defaults. | **Inapplicable.** Rust `WorkerOptions::define_job` registers compiled task handlers and has no filesystem import policy. |
 | [`2c9806c`](https://github.com/graphile/worker/commit/2c9806c) | Website sources changelog from a different filename. | **Inapplicable.** The Rust mdBook and Cargo changelogs are maintained independently. |
 | [`399afcb`](https://github.com/graphile/worker/commit/399afcb9de3e5ac03bddb5b337c19e2353e4cd1e) | Changesets dependency upgrade removes local package patch. | **Inapplicable.** Cargo and Release-plz own Rust package versions and changelogs. |
-| [#669](https://github.com/graphile/worker/pull/669) `3801ab4`; `6ed8427 efbd966 fd65160 4bc5a1b b82c53f 0c2bfd5 67bdbe8 bf566bc 411e5ab 63d717d e074f74 ace41cf f36f18c fd191fe eca4ff6 a9c5f77 919cd1c 59c926f` | Expands retry classification/backoff for server restart, lock pressure and socket errors in enhanced client, batch loops and local returns. Guards failure SQL by claim attempt, covering named/unnamed rows. | **Implemented safe pooled retry classes and both failure-query paths.** Driver conversion records acquisition phase; `SqlRetryPolicy` adds upstream backoff classes. Single and batch SQL retain the owner predicate and match the attempt, preserving named locks on stale replay. Handles still opt in. Rust returns ambiguous execution failures because the pool also accepts non-idempotent writes and raw query callers. Portable EAI_AGAIN classification and automatic recovery from ambiguous commit remain compatibility limits below. LocalQueue already retries returns using its own bounded schedule and pending-claim coordination. |
+| [#669](https://github.com/graphile/worker/pull/669) `3801ab4`; `6ed8427 efbd966 fd65160 4bc5a1b b82c53f 0c2bfd5 67bdbe8 bf566bc 411e5ab 63d717d e074f74 ace41cf f36f18c fd191fe eca4ff6 a9c5f77 919cd1c 59c926f` | Expands retry classification/backoff for server restart, lock pressure and socket errors in enhanced client, batch loops and local returns. Guards failure SQL by claim attempt, covering named/unnamed rows. | **Implemented safe pooled retry classes and both failure-query paths.** Driver conversion records acquisition phase; `SqlRetryPolicy` adds upstream backoff classes. Single and batch SQL check ownership and attempt, accounting for an exhausted keyed retirement as described in [ADR 0009](../adr/0009-safe-postgresql-retry-and-migration-boundaries.md). Skipped stale failures emit no hooks or queue wakeups. Handles still opt in. Rust returns ambiguous execution failures because the pool also accepts non-idempotent writes and raw query callers. Portable EAI_AGAIN classification and automatic recovery from ambiguous commit remain compatibility limits below. LocalQueue already retries returns using its own bounded schedule and pending-claim coordination. |
 | [#673](https://github.com/graphile/worker/pull/673) `b7d159a`; `b7d4b07 3cee3f8` | Node batch loop used to break after the first error. Repairs the retry loop and clears/recreates the deferred backpressure state across subsequent failures. | **Already supported with Rust retry policy.** `src/batcher/shared.rs` drains a bounded channel; there is no deferred backpressure latch. Each batch executes via the pooled executor, so enabling `SqlRetryPolicy` already executes the bounded retry loop. `tests/sql_retry.rs` and the batcher tests cover real statement aborts, falling back per job and subsequent batches. Rust keeps per-job failure fallback and the opt-in policy. |
 | [#674](https://github.com/graphile/worker/pull/674) `d6086d5`; `2b24ba6 ce0e5f8 1484ee2 655e911 aeda57b 76d0227 fa0933e` | Corepack-driven Yarn installs, CI commands and Node Docker build repair. | **Inapplicable.** Rust pins its Rust toolchain, builds binaries through Cargo, and uses npm with a separate lockfile only for the admin UI. |
 | [#670](https://github.com/graphile/worker/pull/670) `a3be4f8`; `66d270b 719ed1e e02ebd4 19f6053 b0f252c e087d64 44ddae7` | The Node pool now waits for pending unbatched success and failure writes on graceful shutdown. | **Already supported.** `runner/release` awaits direct SQL, including payload replacements and closed-channel fallback. `runner/lifecycle/run.rs` and dispatcher drain active slots and stop batchers before returning. `tests/shutdown.rs`, `tests/run_once/release_errors.rs` and `tests/worker_recovery_shutdown.rs` assert persisted outcomes and lock state. Rust recovers interrupted work according to its shutdown/recovery policy. |
@@ -57,7 +60,7 @@ retains its 15 commit dispositions. Current Rust source rechecks follow.
 | [#677](https://github.com/graphile/worker/pull/677) `7b5339b`; `188f088 5e1738e 4cf0136 0594d02` | Node generator expands nested worker settings and changes graphile-config dependencies. | **Already covered in docs.** The mdBook and Rust types document the nested LocalQueue, refetch and shutdown options. The Node generator and its dependency updates have no Rust equivalent. |
 | [#678](https://github.com/graphile/worker/pull/678) `2e9a412`; `2f54e45 3c2f16d` | Clarifies periodic polling, LocalQueue batch size, TTL and useful refetch thresholds. | **Implemented in Rust docs.** The Local Queue guide documents threshold bounds and notification counting during a cached batch. Worker Options explains fallback polling. The descriptions follow `src/local_queue/fetch.rs` and `refetch_delay.rs`. |
 | [#679](https://github.com/graphile/worker/pull/679) `4bcea7a`; `4fbda15` | Publishes Node Docker images only for actual Changesets releases and uses SemVer-derived tags. | **Inapplicable.** Rust has its own release/binary workflows and no matching Changesets Docker publish job. |
-| [#680](https://github.com/graphile/worker/pull/680) `bdf8c94`; `d7a788e 1055eb0 b1c4613 47b33a1 2a05d16 3e07215 11aeb03 6c9a0c4` | Documents the full public WorkerEventMap, distinguishes internal signals and corrects LocalQueue event descriptions. Type declarations moved with no event runtime change. | **Implemented relevant documentation.** Rust uses typed lifecycle hooks and tracing, with no Node EventEmitter or global shutdown event API. The hooks guide now describes empty-batch fetches, pre-persistence return observations, mode changes, and the existing CronBackfill hook. |
+| [#680](https://github.com/graphile/worker/pull/680) `bdf8c94`; `d7a788e 1055eb0 b1c4613 47b33a1 2a05d16 3e07215 11aeb03 6c9a0c4` | Documents the full public WorkerEventMap, distinguishes internal signals and corrects LocalQueue event descriptions. Type declarations moved with no event runtime change. | **Implemented relevant documentation.** Rust uses typed lifecycle hooks and tracing, with no Node EventEmitter or global shutdown event API. The hooks guide now describes empty-batch fetches, acknowledged returns, mode changes, and the existing CronBackfill hook. |
 | [#649](https://github.com/graphile/worker/pull/649) `2bb8b73`; `9b3b596 ce8d56e c6150de 047a613 093e987 d79dccf` | Dedicated guide describes latency, fairness, ownership, expiry, tuning and hook signals for optional prefetch. Side merges integrate main. | **Implemented documentation additions.** Rust already had a Local Queue guide. It now describes priority visibility, idle instances, stale locks and throughput measurements against Rust's per-queue configuration and recovery. No runtime optimization was introduced. |
 
 ## Earlier Rust ports and retained gaps
@@ -117,8 +120,9 @@ The [December 10 tracking ledger](graphile-worker-js-upstream-2026-12-10.md#open
 covers unchanged heads #633, #637, #643, #644, #645, #646, #647, #655, #656,
 #664 and #667. #660, #649 and #668 are now in the merged ledger. #659 was
 superseded by #660's WeakMap; #640 and #651 remain closed without merge.
-The braces advisory remains withdrawn, with braces 3.0.3 in the UI development
-lockfile.
+The [braces advisory](https://github.com/advisories/GHSA-vfj7-8cjw-p6xm)
+remains withdrawn as of October 23, 2026. The UI development lockfile has
+braces 3.0.3.
 
 | PR / current head | Tracking disposition |
 | --- | --- |
@@ -155,10 +159,38 @@ lockfile.
   failures into real rollback/persistence paths. The startup listener test
   gates a driver subscription with a channel and confirms that shutdown
   cancels it and ends the signal stream.
-- `just lint` and `just test-docker` passed on Rust 1.99.1. The Docker suite
+- On the first PR head, `just lint` and `just test-docker` passed on Rust 1.99.1. The Docker suite
   used PostgreSQL 19.0 and ran 91 suites with 582 passing tests
   and 7 ignored. On PostgreSQL 12.22, all 36 focused migration,
   failure and retirement tests passed, including both revision-20 SQL
   upgrades. No installed migration file changed.
 - mdBook 0.4.52, the 14 release-adapter Python tests, the admin UI source-map
   regression under Node 24.22.0, and `git diff --check` passed.
+
+## PR #591 validation follow-up
+
+The native driver contract and [Coverage run 50009800143](https://github.com/leo91000/graphile_worker_rs/actions/runs/50009800143)
+caught an old expectation for acquisition-time connection resets. The updated
+transport test requires structured codes for resets, refusals and unreachable
+networks during acquisition and checks immediate propagation during execution.
+It verifies the same native cause survives cloning in both cases. Permission
+denial remains unclassified. All 22 native database crate tests passed with
+rustls, including both listener reconnection scenarios.
+
+A mixed batch of one stale and one current claim initially emitted two failure
+hooks. The new statement returns the input positions of changed rows, so the
+batch and its per-job fallback now report only persisted outcomes. A direct
+failure skipped by a test trigger emits no failure hook. A separate bounded
+regression injects two lock timeouts on each of two consecutive completion
+batches and two consecutive failure batches. Each batch resumes after its
+third write attempt and each job consumes one task attempt. The test waits
+for the persistence hook before enqueueing the next job.
+
+The follow-up passed 43 PostgreSQL 12.22 checks across migration, failure,
+SQL retry and retirement suites. On PostgreSQL 18.7, focused migration,
+failure, retry, queue wakeup, retirement and shutdown tests passed on
+async-std/SQLx (55) and Tokio/tokio-postgres with rustls (53). Both skipped
+the manual benchmark. Two migration tests require SQLx. The native database
+suite also verifies acquisition-only handling for broken pipes and unexpected
+end of stream. These are deterministic transport and SQL faults. A live
+multi-host restart was outside the tested topologies.

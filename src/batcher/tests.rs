@@ -567,6 +567,85 @@ async fn worker_reports_direct_failure_after_batcher_shutdown() {
     pg_pool.close().await;
 }
 
+/// A skipped stale request cannot emit a hook or pulse its still-locked queue.
+#[tokio::test]
+async fn stale_failure_in_mixed_batch_and_closed_fallback_is_silent() {
+    let Some(pool) = database_pool() else {
+        return;
+    };
+    let schema = setup_schema(&pool, "stale_failure").await;
+    let utils = crate::worker_utils::client::WorkerUtils::new(pool.clone(), schema.clone());
+    for name in ["stale", "current"] {
+        utils
+            .add_raw_job(
+                "mixed_failure",
+                serde_json::json!({}),
+                crate::JobSpec {
+                    queue_name: Some(name.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let tasks = graphile_worker_queries::task_identifiers::get_tasks_details(
+        &pool,
+        &schema,
+        vec!["mixed_failure".into()],
+    )
+    .await
+    .unwrap();
+    let jobs = graphile_worker_queries::batch_get_jobs::batch_get_jobs(
+        &pool,
+        &tasks,
+        &schema,
+        "worker",
+        &[],
+        2,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(jobs.len(), 2);
+    safe_query(format!(
+        "UPDATE {schema}._private_jobs SET attempts = attempts + 1 WHERE id = $1"
+    ))
+    .bind(jobs[0].id())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let failed = Arc::new(AtomicUsize::new(0));
+    let wakeup = Arc::new(crate::queue_wakeup::QueueWakeup::default());
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let batcher = FailureBatcher::new(
+        Duration::from_secs(60),
+        pool.clone(),
+        schema.clone(),
+        "worker".into(),
+        failure_hooks(failed.clone()),
+        async move { shutdown.await.unwrap() }.boxed().shared(),
+        wakeup.clone(),
+    );
+    let request = |index: usize| FailureRequest {
+        job: Arc::new(jobs[index].clone()),
+        error: "handler failed".into(),
+        will_retry: true,
+    };
+    batcher.fail(request(0)).await.unwrap();
+    batcher.fail(request(1)).await.unwrap();
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), batcher.await_shutdown())
+        .await
+        .unwrap();
+    assert_eq!(failed.load(Ordering::SeqCst), 1);
+    assert_eq!(wakeup.next().now_or_never(), Some(1));
+    batcher.fail(request(0)).await.unwrap();
+    assert_eq!(failed.load(Ordering::SeqCst), 1);
+    assert!(wakeup.next().now_or_never().is_none());
+    drop_schema(&pool, &schema).await;
+    pool.close().await;
+}
+
 /// A rejected batch falls back per job, emitting hooks and unlocking only persisted failures.
 #[tokio::test]
 async fn failure_batch_fallback_preserves_partial_persistence() {

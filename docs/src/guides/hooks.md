@@ -229,8 +229,10 @@ Local queue hooks observe the in-process queue used by a worker.
 | `LocalQueueRefetchDelayExpired` | `worker_id` | observer |
 
 A successful fetch emits `LocalQueueGetJobsComplete` even if it fetched zero
-jobs. `LocalQueueReturnJobs` observes a return before it completes.
-`LocalQueueSetMode` observes each mode transition.
+jobs. `LocalQueueReturnJobs` runs after PostgreSQL acknowledges the return
+of unclaimed jobs. `LocalQueueSetMode` reports transitions such as switching
+from polling to waiting. TTL expiry and explicit release set their state
+directly, so use the return hook to count jobs handed back to PostgreSQL.
 
 The local queue mode values are `Starting`, `Polling`, `Waiting`,
 `TtlExpired`, and `Released`.
