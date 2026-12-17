@@ -524,7 +524,7 @@ async fn sqlx_minimum_refill_counts_the_listener_in_the_physical_limit() {
     let pool = ::sqlx::postgres::PgPoolOptions::new()
         .min_connections(2)
         .max_connections(2)
-        .idle_timeout(Duration::from_millis(100))
+        .idle_timeout(None)
         .max_lifetime(None)
         .connect_with(options)
         .await
@@ -532,10 +532,15 @@ async fn sqlx_minimum_refill_counts_the_listener_in_the_physical_limit() {
     let database = Database::from(&pool);
     let channel = unique_channel("refill_channel");
     let mut stream = database.listen(&channel).await.unwrap().unwrap();
+    let mut retiring = pool.acquire().await.unwrap();
     let initial: i32 = ::sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&pool)
+        .fetch_one(&mut *retiring)
         .await
         .unwrap();
+    // Trigger SQLx's minimum-connection maintenance explicitly. The periodic
+    // reaper otherwise uses the idle timeout as its connection deadline too.
+    retiring.close_on_drop();
+    drop(retiring);
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let gone: bool = ::sqlx::query_scalar(
@@ -545,15 +550,20 @@ async fn sqlx_minimum_refill_counts_the_listener_in_the_physical_limit() {
             .fetch_one(&observer)
             .await
             .unwrap();
-            if gone && pool.num_idle() > 0 {
+            if gone && pool.size() == 2 && pool.num_idle() > 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("idle connection was not reaped and replaced");
-    let _lease = pool.acquire().await.unwrap();
+    .expect("SQLx did not replace the retired connection");
+    let mut lease = pool.acquire().await.unwrap();
+    let replacement: i32 = ::sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *lease)
+        .await
+        .unwrap();
+    assert_ne!(replacement, initial);
     let count: i64 =
         ::sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE application_name = $1")
             .bind(&name)
@@ -575,7 +585,7 @@ async fn sqlx_minimum_refill_counts_the_listener_in_the_physical_limit() {
         .unwrap()
         .unwrap();
     assert_eq!(notification.payload, "refilled");
-    drop(_lease);
+    drop(lease);
     drop(stream);
     pool.close().await;
     observer.close().await;

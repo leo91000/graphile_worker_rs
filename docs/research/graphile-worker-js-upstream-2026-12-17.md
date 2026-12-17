@@ -284,3 +284,17 @@ database crate passed 31 tests on each of PostgreSQL 12.22 and 18.7.
 The async-std/SQLx migration, queue wakeup and shutdown suites passed 36
 tests and skipped the manual benchmark. TLS 1.2 and TLS 1.3 each passed
 24 connector and driver checks.
+
+## Deterministic minimum refill
+
+[Coverage run 50026131210](https://github.com/leo91000/graphile_worker_rs/actions/runs/50026131210)
+timed out waiting for periodic idle reaping and replacement under load.
+SQLx 0.9.1 gives that refill the remainder of the reaper's interval, which
+the fixture had set to 100 ms. The revised test retires the application
+lease with `close_on_drop` to trigger the same minimum-connection maintenance
+directly. It requires the old backend to disappear, observes the pool refill
+to two, checks a distinct replacement PID, counts physical sessions and
+receives a notification. In an isolated checkout of `368b8b2` the revised
+test reproduced three sessions against the limit of two. It passed on the
+corrected implementation in 40 runs at eight-way concurrency and in the
+combined 16-test driver contract suite.
