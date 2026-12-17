@@ -61,8 +61,13 @@ The current package contains revisions `1` through `23`. The revisions marked as
 breaking in the registry are:
 
 ```text
-1, 3, 11, 13, 14, 16
+1, 3, 11, 13, 14, 16, 23
 ```
+
+Revision 23 adds claim and failure tracking columns to the private jobs
+table. Drain older workers before migration and reopen application pools
+afterward. A cached claim plan using `RETURNING *` can otherwise fail with
+SQLSTATE `0A000` when PostgreSQL detects the changed result type.
 
 The runner supports taking over from an existing Graphile Worker schema as long
 as the `migrations` table accurately records the already-applied revision. For

@@ -109,15 +109,9 @@ Use practical sizing:
 - Keep enough pool capacity for polling, job updates, LISTEN/NOTIFY handling,
   recovery, cron scheduling, and any database work done inside job handlers.
 
-The SQLx listener borrows one permit from the worker pool for its lifetime.
-Allow enough capacity for job queries alongside the listener. The dedicated
-listener session inherits the pool's connection options and callbacks.
-With a nonzero minimum connection count, SQLx reserves the listener directly
-in the worker pool so that idle connection replacement accounts for it.
-With the default zero minimum, a private child pool shares the worker pool's
-connection permits. Its release and checkout callbacks must preserve LISTEN
-subscriptions through handoff. The driver checks the requested channels
-before handing the session to the listener.
+The SQLx listener uses one connection from the supplied pool for the
+lifetime of the subscription. Allow capacity for job queries alongside
+the listener. The same session subscribes to all requested channels.
 
 The worker polls PostgreSQL when notifications are not enough and for scheduled
 jobs. The default poll interval is one second. Lower intervals can improve

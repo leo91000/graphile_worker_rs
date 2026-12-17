@@ -1,6 +1,5 @@
 pub(crate) mod driver;
 mod executor;
-mod listener;
 mod params;
 mod rows;
 mod session;

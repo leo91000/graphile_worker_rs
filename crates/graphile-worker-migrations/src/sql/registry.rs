@@ -24,7 +24,7 @@ mod tests {
                 .filter(|migration| migration.is_breaking())
                 .map(|migration| migration.migration_number())
                 .collect::<Vec<_>>(),
-            vec![1, 3, 11, 13, 14, 16]
+            vec![1, 3, 11, 13, 14, 16, 23]
         );
     }
 

@@ -1,3 +1,6 @@
+-- graphile-worker-rs:breaking
+
+-- Adding columns changes the result type of cached RETURNING * plans.
 ALTER TABLE :GRAPHILE_WORKER_SCHEMA._private_jobs
     ADD COLUMN claim_generation bigint NOT NULL DEFAULT 0,
     ADD COLUMN last_failure_receipt text;

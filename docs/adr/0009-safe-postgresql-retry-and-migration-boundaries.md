@@ -35,6 +35,11 @@ existing guarded per-job fallback. Observer delivery remains best effort when
 the database stays unreachable, the row is deleted or a later batch overwrites
 the receipt before confirmation.
 
+Revision 23 is breaking because it changes the row type returned by prepared
+`RETURNING *` statements. A session that prepared the old result shape can
+receive SQLSTATE `0A000` after the migration. Drain workers before upgrading
+and reopen the pools before resuming work.
+
 Revision 23 initializes existing rows at generation zero and preserves their
 locks and the retirement markers from revision 22. A pre-upgrade snapshot
 without a generation can use the attempt check for a generation-zero row.
@@ -46,29 +51,29 @@ Upstream [#668](https://github.com/graphile/worker/pull/668) makes Node client
 release idempotent while LISTEN is in flight. The Rust runner selects shutdown
 during initial subscription. Tokio-postgres owns each connection task through
 a join set and cancellation closes the socket, including during reconnect.
-With a nonzero `min_connections`, SQLx can refill the parent pool based
-on its physical connection count even while a child owns a parent permit.
-These pools use `PgListener::connect_with` directly on the supplied pool.
-This keeps the physical listener lease visible to the reaper and uses the
-application's ordinary connection callbacks. SQLx owns the subscription
-and asynchronous UNLISTEN cleanup on this path.
 
-With the default zero minimum, a one-connection child pool borrows a permit
-from the application pool and inherits its connection options and callbacks.
-When the main pool has reached its maximum size, the worker first closes
-one checked-out connection to free a server slot. SQLx 0.9 exposes the
-child pool and explicit handoff through `PoolOptions::parent` and
-`PoolConnection::return_to_pool`. Both are hidden in rustdoc and require
-rechecking when updating SQLx.
+The worker checks for shutdown before starting LISTEN. A driver opts into
+cancellation through `DatabaseDriver::can_cancel_listen` if dropping its
+startup future also releases its resources. Tokio-postgres opts in. Other
+drivers finish an in-flight subscription before the worker returns. If
+shutdown won the race, a late LISTEN error is consumed and the worker stops.
 
-The initial LISTEN and the subscription check after a release and checkout
-each run under a separate close-on-drop lease. A stalled response during
-either operation can be cancelled without waiting for UNLISTEN. Executing
-LISTEN outside connection initialization preserves PostgreSQL diagnostics.
-The driver checks all requested channels because callbacks can reset sessions.
-Only after the check does it transfer the connection to `PgListener`.
-A lost socket repeats the handshake. Closing the application pool ends
-the listener stream.
+SQLx 0.9.1 owns its connection inside `PgListener`. Its destructor spawns
+an UNLISTEN query that waits for any pending response. SQLx exposes no
+way to discard that lease directly or to turn a close-on-drop lease into
+a listener. The runner consequently drains SQLx startup. A server that
+stalls indefinitely can delay shutdown. The worker uses one lease from
+the supplied pool for the entire subscription. This preserves application
+callbacks, physical connection limits and server errors. There is no
+intermediate release that could lose a channel or replace the session.
+SQLx also owns reconnection and resubscription.
+
+Immediate cancellation of SQLx startup is deferred until the driver offers
+an abortable subscription or direct transfer of a checked-out lease. A child
+pool experiment failed the minimum-refill and callback-reset requirements.
+The stalled-response test for that experiment is preserved with the audit
+evidence. The direct driver tests cover the physical connection limit,
+both reset timings, invalid channels and resubscription after socket loss.
 
 Upstream [#671](https://github.com/graphile/worker/pull/671) rejects several
 characters in configured schema names. Rust retains PostgreSQL identifier

@@ -193,8 +193,25 @@ async fn revision_23_preserves_an_existing_claim_and_invalidates_it_on_reclaim()
         let old = claim().await.unwrap().unwrap();
         assert_eq!(*old.claim_generation(), None);
         let before = db.get_jobs().await;
+        // Hold one server session across the migration, as a running worker
+        // using persistent SQLx statements would do.
+        let mut session = db.test_pool.acquire().await.unwrap();
+        const PREPARE: &str = "PREPARE claim_result AS UPDATE graphile_worker._private_jobs
+            SET attempts = attempts + 1 WHERE false RETURNING *";
+        sqlx::raw_sql(PREPARE).execute(&mut *session).await.unwrap();
+        sqlx::raw_sql("EXECUTE claim_result").execute(&mut *session).await.unwrap();
+
         migrate(&db.database, "graphile_worker").await.unwrap();
         assert_eq!(db.get_jobs().await, before);
+        let breaking: bool = sqlx::query_scalar("SELECT breaking FROM graphile_worker.migrations WHERE id = 23")
+            .fetch_one(&db.test_pool).await.unwrap();
+        assert!(breaking);
+        let error = sqlx::raw_sql("EXECUTE claim_result").execute(&mut *session).await.unwrap_err();
+        assert_eq!(error.as_database_error().unwrap().code().as_deref(), Some("0A000"));
+        sqlx::raw_sql("DEALLOCATE claim_result").execute(&mut *session).await.unwrap();
+        sqlx::raw_sql(PREPARE).execute(&mut *session).await.unwrap();
+        sqlx::raw_sql("EXECUTE claim_result").execute(&mut *session).await.unwrap();
+        session.close().await.unwrap();
 
         let release = |job| graphile_worker::sql::fail_job::single::fail_job_if_owned(
             &db.database, job, "graphile_worker", "worker", "failed", None,

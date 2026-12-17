@@ -120,6 +120,10 @@ impl DatabaseDriver for TokioPostgresDatabase {
         })
     }
 
+    fn can_cancel_listen(&self) -> bool {
+        true
+    }
+
     fn listen<'a>(
         &'a self,
         channel: &'a str,

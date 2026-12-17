@@ -241,7 +241,8 @@ explicit `reschedule_jobs` remains available to retry them deliberately.
 
 ## Revision 23 and failure ownership
 
-Revision 23 adds a claim generation to the private jobs table. It advances
+Revision 23 is a [breaking migration](../operations/migrations.md#packaged-revisions).
+It adds a claim generation to the private jobs table. It advances
 when PostgreSQL assigns a job lock, independent of attempts and the lock
 timestamp. Rust failure writes retain the claimed generation, so rescheduling
 or permanently failing an older running job still lets its current handler

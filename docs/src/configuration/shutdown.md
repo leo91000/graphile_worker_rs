@@ -153,6 +153,13 @@ failure batchers stop and LocalQueue returns any prefetched claims. When worker
 recovery is enabled, heartbeats continue until running jobs and batchers have
 drained, so other workers do not recover jobs still running in the grace period.
 
+If shutdown begins while LISTEN is starting, tokio-postgres cancels setup
+and closes its connection. SQLx waits for the in-flight subscription to
+finish, so an unresponsive server can delay shutdown. A late subscription
+error after shutdown was requested is discarded. Custom drivers can opt
+into immediate cancellation with `DatabaseDriver::can_cancel_listen`
+when dropping the future safely releases the connection.
+
 ## Interrupted Job Retry Delay
 
 `interrupted_job_retry_delay` controls when a job aborted by shutdown becomes

@@ -1,9 +1,11 @@
+use futures::StreamExt;
 use sqlx::PgPool;
 
-use super::listener::subscribe;
 use super::session::SqlxSession;
 use super::transaction::SqlxTransaction;
-use crate::{Database, DatabaseDriver, DbError, DbExecutor, DbTransaction, NotificationStream};
+use crate::{
+    Database, DatabaseDriver, DbError, DbExecutor, DbTransaction, Notification, NotificationStream,
+};
 
 #[derive(Clone, Debug)]
 pub struct SqlxDatabase {
@@ -109,11 +111,24 @@ impl DatabaseDriver for SqlxDatabase {
         primary: &'a str,
         additional: &'a [&'a str],
     ) -> crate::BoxFuture<'a, Result<Option<NotificationStream>, DbError>> {
-        Box::pin(async move { subscribe(&self.pool, primary, additional).await.map(Some) })
+        Box::pin(async move {
+            let mut listener = sqlx::postgres::PgListener::connect_with(&self.pool).await?;
+            let channels = std::iter::once(primary).chain(additional.iter().copied());
+            listener.listen_all(channels).await?;
+            let stream = listener.into_stream().map(|result| {
+                result
+                    .map(|notification| Notification {
+                        channel: notification.channel().to_string(),
+                        payload: notification.payload().to_string(),
+                    })
+                    .map_err(Into::into)
+            });
+            Ok(Some(Box::pin(stream) as NotificationStream))
+        })
     }
 }
 
-/// Acquisition faults happened before sending the caller's SQL.
+/// Pool acquisition happens before execution, so these faults are safe to retry.
 pub(crate) fn acquisition_error(error: sqlx::Error) -> DbError {
     let code = if matches!(error, sqlx::Error::PoolTimedOut) {
         Some("ETIMEDOUT")

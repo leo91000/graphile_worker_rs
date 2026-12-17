@@ -55,7 +55,7 @@ retains its 15 commit dispositions. Current Rust source rechecks follow.
 | [#673](https://github.com/graphile/worker/pull/673) `b7d159a`; `b7d4b07 3cee3f8` | Node batch loop used to break after the first error. Repairs the retry loop and clears/recreates the deferred backpressure state across subsequent failures. | **Already supported with Rust retry policy.** `src/batcher/shared.rs` drains a bounded channel; there is no deferred backpressure latch. Each batch executes via the pooled executor, so enabling `SqlRetryPolicy` already executes the bounded retry loop. `tests/sql_retry.rs` and the batcher tests cover real statement aborts, falling back per job and subsequent batches. Rust keeps per-job failure fallback and the opt-in policy. |
 | [#674](https://github.com/graphile/worker/pull/674) `d6086d5`; `2b24ba6 ce0e5f8 1484ee2 655e911 aeda57b 76d0227 fa0933e` | Corepack-driven Yarn installs, CI commands and Node Docker build repair. | **Inapplicable.** Rust pins its Rust toolchain, builds binaries through Cargo, and uses npm with a separate lockfile only for the admin UI. |
 | [#670](https://github.com/graphile/worker/pull/670) `a3be4f8`; `66d270b 719ed1e e02ebd4 19f6053 b0f252c e087d64 44ddae7` | The Node pool now waits for pending unbatched success and failure writes on graceful shutdown. | **Already supported.** `runner/release` awaits direct SQL, including payload replacements and closed-channel fallback. `runner/lifecycle/run.rs` and dispatcher drain active slots and stop batchers before returning. `tests/shutdown.rs`, `tests/run_once/release_errors.rs` and `tests/worker_recovery_shutdown.rs` assert persisted outcomes and lock state. Rust recovers interrupted work according to its shutdown/recovery policy. |
-| [#668](https://github.com/graphile/worker/pull/668) `7ee9755`; `1cd8a16 28a3e1c 9f79bf3 bb2a91b 5488a73 7aaba2e` | A LISTEN failure and shutdown could release the same Node client twice. Guards client ownership and tests the interleaving. | **Implemented shutdown during setup.** Rust has no pool release callback to double-invoke. SQLx owns the `PgListener`, and the native driver owns the client/connection stream. `job_signal_stream` now cancels the startup subscription when shutdown wins and the fault test checks that the in-flight request is dropped. Both drivers also close a socket stalled during initial LISTEN. The native driver contract kills a subscribed backend and verifies resubscription. |
+| [#668](https://github.com/graphile/worker/pull/668) `7ee9755`; `1cd8a16 28a3e1c 9f79bf3 bb2a91b 5488a73 7aaba2e` | A LISTEN failure and shutdown could release the same Node client twice. Guards client ownership and tests the interleaving. | **Implemented shutdown coordination.** Rust owns each listener once. The worker skips startup when shutdown is already pending and consumes late errors when it wins during setup. Tokio-postgres cancels the subscription and closes the socket. SQLx uses one pool lease and drains in-flight setup. Immediate SQLx socket cancellation is deferred under [ADR 0009](../adr/0009-safe-postgresql-retry-and-migration-boundaries.md). |
 | [#676](https://github.com/graphile/worker/pull/676) `060a095`; `22e758e 2bb97ab` | TSDoc defaults render with `@defaultValue`. | **Inapplicable mechanism.** Rust uses rustdoc and mdBook. Rust defaults come from its builders, as documented in [Worker Options](../src/configuration/worker-options.md). |
 | [#677](https://github.com/graphile/worker/pull/677) `7b5339b`; `188f088 5e1738e 4cf0136 0594d02` | Node generator expands nested worker settings and changes graphile-config dependencies. | **Already covered in docs.** The mdBook and Rust types document the nested LocalQueue, refetch and shutdown options. The Node generator and its dependency updates have no Rust equivalent. |
 | [#678](https://github.com/graphile/worker/pull/678) `2e9a412`; `2f54e45 3c2f16d` | Clarifies periodic polling, LocalQueue batch size, TTL and useful refetch thresholds. | **Implemented in Rust docs.** The Local Queue guide documents threshold bounds and notification counting during a cached batch. Worker Options explains fallback polling. The descriptions follow `src/local_queue/fetch.rs` and `refetch_delay.rs`. |
@@ -168,6 +168,9 @@ braces 3.0.3.
   regression under Node 24.22.0, and `git diff --check` passed.
 
 ## PR #591 validation follow-up
+
+The following review history records intermediate revisions. The fourth
+review section describes the final LISTEN policy and migration classification.
 
 The native driver contract and [Coverage run 50009800143](https://github.com/leo91000/graphile_worker_rs/actions/runs/50009800143)
 caught an old expectation for acquisition-time connection resets. The updated
@@ -298,3 +301,42 @@ receives a notification. In an isolated checkout of `368b8b2` the revised
 test reproduced three sessions against the limit of two. It passed on the
 corrected implementation in 40 runs at eight-way concurrency and in the
 combined 16-test driver contract suite.
+
+## Fourth review on PR #591
+
+Review of `4876da7` reproduced a missing notification when a second
+`after_release` callback cleared a channel, and a retained socket when a
+stalled SQLx subscription was dropped with a nonzero pool minimum. The
+child pool experiment was removed. All SQLx configurations now subscribe
+on the actual receiving session from the application pool, with no release
+between subscription and consumption. The regression checks both channels
+with callbacks that reset the session on the first or second release. It
+also verifies that neither release happens during setup.
+
+**Deferred improvement for SQLx.** The Node double-release callback has
+no Rust equivalent. Tokio-postgres can abort pending subscription because
+it owns its polling task. In SQLx 0.9.1 the pool connection is private
+to `PgListener` and dropping it starts asynchronous UNLISTEN behind the
+outstanding command. Draining setup keeps shutdown from abandoning an
+unconfirmed subscription, but a stalled server can delay it. An abortable
+SQLx LISTEN API or direct handoff of a leased connection would permit
+bounded cancellation. The earlier attempts exposed extra physical
+connections during minimum refill, loss of subscription across callbacks,
+or cleanup waiting on an unresponsive connection. The stalled SQLx
+reproducer is preserved separately against `4876da7`. The worker tests
+exercise shutdown before startup, cancellable setup, and a late error from
+a driver that requires draining.
+
+**Breaking migration.** The revision-22 upgrade fixture prepared a claim
+with `RETURNING *` and observed SQLSTATE `0A000` on reuse after revision 23.
+Repreparing succeeded. The new revision carries the breaking flag in the
+registry, committed ledger and migration notices. Drain workers before the
+upgrade and reopen the pools. Revisions 1–22 remain byte-for-byte intact.
+
+The fourth review changes passed `just lint`, `just test-docker` (596 passed,
+seven ignored across 93 suites) and both TLS versions (24 checks each).
+The combined driver database crate passed 30 tests each on PostgreSQL 12.22
+and 18.7. PostgreSQL 12.22 passed 46 migration, failure, retry and retirement
+tests. PostgreSQL 18.7 passed 36 focused async-std/SQLx tests and 34 focused
+Tokio/tokio-postgres tests, each with the manual benchmark ignored. The
+mdBook build passed after restoring the missing 0.4.52 executable.

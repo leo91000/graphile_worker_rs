@@ -21,8 +21,13 @@ pub trait DatabaseDriver: DbExecutor + fmt::Debug + Any {
         })
     }
 
-    /// Subscribes to a channel. The worker may drop the future during shutdown,
-    /// so resources acquired during setup must be released on cancellation.
+    /// Whether dropping a pending LISTEN future releases its connection without
+    /// waiting for the server. Drivers opt in after verifying their cleanup path.
+    fn can_cancel_listen(&self) -> bool {
+        false
+    }
+
+    /// Subscribes to a channel.
     fn listen<'a>(
         &'a self,
         channel: &'a str,
@@ -30,7 +35,7 @@ pub trait DatabaseDriver: DbExecutor + fmt::Debug + Any {
 
     /// Listen on a primary channel and, where supported, additional channels
     /// on the same connection. Single-channel drivers retain their primary
-    /// subscription by default. Like `listen`, setup may be cancelled.
+    /// subscription by default. The same cancellation policy applies to both.
     fn listen_with_channels<'a>(
         &'a self,
         primary: &'a str,
@@ -85,6 +90,11 @@ impl Database {
     /// Acquires a pinned session. Pooled statement retries do not apply to it.
     pub async fn acquire_session(&self) -> Result<Box<dyn DbExecutor>, DbError> {
         self.inner.acquire_session().await
+    }
+
+    /// Whether the driver supports cancellation during initial subscription.
+    pub fn can_cancel_listen(&self) -> bool {
+        self.inner.can_cancel_listen()
     }
 
     pub async fn listen(&self, channel: &str) -> Result<Option<NotificationStream>, DbError> {
