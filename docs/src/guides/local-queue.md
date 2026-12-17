@@ -89,10 +89,18 @@ When the cached batch is drained, the queue returns to `Polling`. When TTL
 expires, unclaimed jobs are returned to PostgreSQL and later fetches can poll
 again.
 
+While a Local Queue is waiting with cached jobs, a notification can count
+toward an active refetch delay's abort threshold. It does not replace the
+current batch. A newly enqueued high-priority job is considered when a worker
+next fetches from PostgreSQL, alongside the normal handling of notifications
+and polls.
+
 ## Refetch Delay
 
 Refetch delay starts when a fetch returns fewer jobs than requested and the
-number of jobs fetched is not greater than the configured threshold.
+number of jobs fetched is at most the configured threshold. A threshold of
+zero delays only empty fetches. A threshold at or above `size - 1` delays every
+partial fetch. Full batches bypass this delay.
 
 ```rust,ignore
 use graphile_worker::{LocalQueueConfig, RefetchDelayConfig};
@@ -136,6 +144,17 @@ let config = LocalQueueConfig::default()
 
 In this example, up to `200` jobs may be locked locally if worker concurrency is
 at least `4`.
+
+Prefetch can keep ready jobs locked while another process has idle slots. A
+smaller batch reduces the amount of work each process holds. A shorter TTL
+lets other workers compete sooner for unclaimed jobs when task runtimes vary.
+After an abrupt exit, prefetched claims need the usual worker recovery.
+Completion and failure batching can also be enabled with direct job fetching.
+
+Observe batch sizes, mode changes, returns and refetch delays with the
+[Local Queue hooks](hooks.md#local-queue-hooks). When tuning a bursty workload,
+compare job start latency and database fetch rate during both the burst and
+the quiet period.
 
 ## Shutdown And TTL
 

@@ -137,6 +137,6 @@ pub(crate) fn acquisition_error(error: sqlx::Error) -> DbError {
     };
     match code {
         Some(code) => DbError::connection_failure(error.to_string(), code),
-        None => error.into(),
+        None => DbError::from(error).at_pool_acquisition(),
     }
 }

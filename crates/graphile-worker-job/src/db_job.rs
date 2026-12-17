@@ -87,6 +87,9 @@ pub struct DbJob {
     pub(crate) flags: Option<Value>,
     /// Foreign key to the tasks table identifying the task type
     pub(crate) task_id: i32,
+    /// Database generation of the claim, if read from a schema that tracks it.
+    #[cfg_attr(feature = "driver-sqlx", sqlx(default))]
+    pub(crate) claim_generation: Option<i64>,
 }
 
 impl DbJob {
@@ -108,7 +111,14 @@ impl DbJob {
             locked_by: data.locked_by,
             flags: data.flags,
             task_id: data.task_id,
+            claim_generation: None,
         }
+    }
+
+    /// Attaches the database generation without changing the public data constructor.
+    pub fn with_claim_generation(mut self, claim_generation: Option<i64>) -> Self {
+        self.claim_generation = claim_generation;
+        self
     }
 
     pub fn into_data(self) -> DbJobData {

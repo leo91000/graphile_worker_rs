@@ -7,11 +7,11 @@ use crate::DbError;
 
 /// Opt-in retries for pooled statements whose failure is known to precede commit.
 ///
-/// Uses Graphile Worker's exponential backoff: 50ms for serialization/deadlock,
-/// 3s for unavailable connections, multiplied by 1.5 per retry, capped at 5s
-/// and 120s respectively, then jittered by 0.5–1.5. The default is 100 total
-/// attempts. Transactions and LISTEN
-/// are excluded; callers must retry an entire transaction themselves.
+/// Starts at 50ms for serialization failures, deadlocks and unavailable locks,
+/// or 3s for most unavailable connections. Backoff multiplies by 1.5 and uses
+/// 0.5–1.5 jitter after capping. The default is 100 total attempts.
+/// Transactions and LISTEN are excluded; callers must retry an entire
+/// transaction themselves.
 #[derive(Clone, Copy, Debug)]
 pub struct SqlRetryPolicy {
     max_attempts: NonZeroU32,
@@ -53,12 +53,17 @@ impl SqlRetryPolicy {
         operation().await
     }
 
-    /// Never retries ambiguous execution-time I/O failures or other SQLSTATEs.
+    /// Never retries ambiguous execution-time disconnects.
     fn backoff(error: &DbError, previous_attempts: u32, jitter: f64) -> Option<Duration> {
-        let (minimum, maximum) = match error.code() {
-            Some("40001" | "40P01") => (50.0, 5_000.0),
-            Some("57P03") => (3000.0, 120_000.0),
-            Some("EHOSTUNREACH" | "ETIMEDOUT") if error.is_connection_failure() => {
+        let (minimum, maximum) = match error.code()? {
+            "40001" | "40P01" => (50.0, 5_000.0),
+            "55P03" => (50.0, 120_000.0),
+            "08001" | "53300" | "57P03" => (3000.0, 120_000.0),
+            "57P05" if error.is_connection_failure() => (50.0, 5_000.0),
+            "57P01" | "57P02" | "ECONNREFUSED" | "ECONNRESET" | "EHOSTUNREACH" | "ENETUNREACH"
+            | "EPIPE" | "EOF" | "ETIMEDOUT"
+                if error.is_connection_failure() =>
+            {
                 (3000.0, 120_000.0)
             }
             _ => return None,

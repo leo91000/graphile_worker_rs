@@ -109,6 +109,10 @@ Use practical sizing:
 - Keep enough pool capacity for polling, job updates, LISTEN/NOTIFY handling,
   recovery, cron scheduling, and any database work done inside job handlers.
 
+The SQLx listener uses one connection from the supplied pool for the
+lifetime of the subscription. Allow capacity for job queries alongside
+the listener. The same session subscribes to all requested channels.
+
 The worker polls PostgreSQL when notifications are not enough and for scheduled
 jobs. The default poll interval is one second. Lower intervals can improve
 responsiveness but increase database load:

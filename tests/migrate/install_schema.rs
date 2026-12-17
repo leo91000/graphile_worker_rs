@@ -23,7 +23,7 @@ async fn migration_install_schema_and_second_migration_does_not_harm() {
 
         let migrations = test_db.get_migrations().await;
 
-        assert_eq!(migrations.len(), 22);
+        assert_eq!(migrations.len(), 23);
         let m0 = &migrations[0];
         assert_eq!(m0.id, 1);
 
@@ -75,9 +75,9 @@ async fn concurrent_migrations_on_fresh_database_succeed() {
         result_4.expect("fourth concurrent migration should succeed");
 
         let migrations = test_db.get_migrations().await;
-        assert_eq!(migrations.len(), 22);
+        assert_eq!(migrations.len(), 23);
         assert_eq!(migrations.first().map(|migration| migration.id), Some(1));
-        assert_eq!(migrations.last().map(|migration| migration.id), Some(22));
+        assert_eq!(migrations.last().map(|migration| migration.id), Some(23));
     })
     .await;
 }
@@ -171,6 +171,45 @@ async fn migration_insert_non_clash_error_is_returned() {
             MigrateError::SqlError(error) => assert_eq!(error.code(), Some("22012")),
             error => panic!("expected SQL error, got {error:?}"),
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn migration_rejects_dollar_quote_delimiter_before_schema_install() {
+    with_test_db(|db| async move {
+        let name = "worker$$archive";
+        let result = migrate(&db.database, name).await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("dollar-quote delimiter"),
+            "unexpected migration diagnostic"
+        );
+        let exists: bool =
+            sqlx::query_scalar("select exists(select from pg_namespace where nspname = $1)")
+                .bind(name)
+                .fetch_one(&db.test_pool)
+                .await
+                .unwrap();
+        assert!(!exists);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn migration_supports_quoted_schema_identifiers() {
+    with_test_db(|db| async move {
+        let schema = graphile_worker::Schema::new(r#"Case "worker's" \ archive$"#);
+        migrate(&db.database, &schema).await.unwrap();
+        migrate(&db.database, &schema).await.unwrap();
+        let sql = format!("select count(*) from {}", schema.identifier("migrations"));
+        let count: i64 = helpers::sql::safe_query_scalar(sql)
+            .fetch_one(&db.test_pool)
+            .await
+            .unwrap();
+        assert_eq!(count as usize, GRAPHILE_WORKER_MIGRATIONS.len());
     })
     .await;
 }

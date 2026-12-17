@@ -15,6 +15,10 @@ use graphile_worker_migrations::migrate;
 migrate(&database, "graphile_worker").await?;
 ```
 
+Pass the raw PostgreSQL schema name. Mixed case, spaces and quoted identifier
+characters are supported. A name containing `$$` conflicts with the SQL
+function body delimiter and is rejected before schema installation.
+
 ## What migrate does
 
 On each run, the migration runner reads:
@@ -53,12 +57,17 @@ Migration SQL is bundled in the `graphile_worker_migrations` crate under
 `src/sql`. At runtime the crate loads those files into the
 `GRAPHILE_WORKER_MIGRATIONS` registry in revision order.
 
-The current package contains revisions `1` through `22`. The revisions marked as
+The current package contains revisions `1` through `23`. The revisions marked as
 breaking in the registry are:
 
 ```text
-1, 3, 11, 13, 14, 16
+1, 3, 11, 13, 14, 16, 23
 ```
+
+Revision 23 adds claim and failure tracking columns to the private jobs
+table. Drain older workers before migration and reopen application pools
+afterward. A cached claim plan using `RETURNING *` can otherwise fail with
+SQLSTATE `0A000` when PostgreSQL detects the changed result type.
 
 The runner supports taking over from an existing Graphile Worker schema as long
 as the `migrations` table accurately records the already-applied revision. For

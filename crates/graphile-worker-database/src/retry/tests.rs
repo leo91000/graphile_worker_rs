@@ -148,6 +148,15 @@ async fn exhausted_policy_returns_last_error_without_final_delay() {
 async fn connection_retries_require_known_pre_execution_failure() {
     for error in [
         DbError::with_code("starting up", "57P03"),
+        DbError::with_code("cannot establish connection", "08001"),
+        DbError::with_code("too many connections", "53300"),
+        DbError::with_code("restart", "57P01").at_pool_acquisition(),
+        DbError::with_code("crash", "57P02").at_pool_acquisition(),
+        DbError::connection_failure("connection refused", "ECONNREFUSED"),
+        DbError::connection_failure("connection reset", "ECONNRESET"),
+        DbError::connection_failure("broken pipe", "EPIPE"),
+        DbError::connection_failure("unexpected end of stream", "EOF"),
+        DbError::connection_failure("network unreachable", "ENETUNREACH"),
         DbError::connection_failure("unreachable", "EHOSTUNREACH"),
         DbError::connection_failure("timeout", "ETIMEDOUT"),
     ] {
@@ -164,6 +173,12 @@ async fn connection_retries_require_known_pre_execution_failure() {
     for error in [
         DbError::new("connection lost after sending"),
         DbError::with_code("unknown timeout", "ETIMEDOUT"),
+        DbError::with_code("shutdown after sending", "57P01"),
+        DbError::with_code("crash after sending", "57P02"),
+        DbError::with_code("idle close after sending", "57P05"),
+        DbError::with_code("reset after sending", "ECONNRESET"),
+        DbError::with_code("broken pipe after sending", "EPIPE"),
+        DbError::with_code("end of stream after sending", "EOF"),
         DbError::with_code("unknown unreachable", "EHOSTUNREACH"),
         DbError::with_code("syntax", "42601"),
         DbError::with_code("unique", "23505"),
@@ -233,8 +248,27 @@ fn acquisition_classification_keeps_ambiguous_execution_errors_unmarked() {
     );
     assert_eq!(
         DbError::connection_io_code(&std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
-        None
+        Some("ECONNRESET")
     );
+    assert_eq!(
+        DbError::connection_io_code(&std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),
+        Some("ECONNREFUSED")
+    );
+    assert_eq!(
+        DbError::connection_io_code(&std::io::Error::from(
+            std::io::ErrorKind::NetworkUnreachable
+        )),
+        Some("ENETUNREACH")
+    );
+    for (kind, code) in [
+        (std::io::ErrorKind::BrokenPipe, "EPIPE"),
+        (std::io::ErrorKind::UnexpectedEof, "EOF"),
+    ] {
+        assert_eq!(
+            DbError::connection_io_code(&std::io::Error::from(kind)),
+            Some(code)
+        );
+    }
     #[cfg(feature = "driver-sqlx")]
     {
         let error = crate::sqlx::driver::acquisition_error(::sqlx::Error::PoolTimedOut);
@@ -260,9 +294,11 @@ fn delay_matches_upstream_calculator_at_pinned_jitter() {
     for (code, min_ms, cap_ms) in [
         ("40001", 50, 5000),
         ("40P01", 50, 5000),
+        ("55P03", 50, 120000),
+        ("57P05", 50, 5000),
         ("57P03", 3000, 120000),
     ] {
-        let error = DbError::with_code("fault", code);
+        let error = DbError::with_code("fault", code).at_pool_acquisition();
         for (previous, base) in [
             (0, min_ms as f64),
             (1, min_ms as f64 * 1.5),

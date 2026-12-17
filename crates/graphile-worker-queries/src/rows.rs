@@ -22,7 +22,8 @@ pub fn db_job_from_row(row: &DbRow) -> core::result::Result<DbJob, DbError> {
         locked_by: row.try_get("locked_by")?,
         flags: row.try_get("flags")?,
         task_id: row.try_get("task_id")?,
-    }))
+    })
+    .with_claim_generation(row.try_get_if_present("claim_generation")?))
 }
 
 pub(crate) fn collect_column<T>(rows: &[DbRow], column: &str) -> WorkerResult<Vec<T>>

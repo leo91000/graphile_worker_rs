@@ -9,7 +9,7 @@ mod tests {
 
     #[test]
     fn generated_migrations_are_ordered() {
-        assert_eq!(GRAPHILE_WORKER_MIGRATIONS.len(), 22);
+        assert_eq!(GRAPHILE_WORKER_MIGRATIONS.len(), 23);
         for (index, migration) in GRAPHILE_WORKER_MIGRATIONS.iter().enumerate() {
             assert_eq!(migration.migration_number(), index as u32 + 1);
             assert!(!migration.stmts.is_empty());
@@ -24,7 +24,7 @@ mod tests {
                 .filter(|migration| migration.is_breaking())
                 .map(|migration| migration.migration_number())
                 .collect::<Vec<_>>(),
-            vec![1, 3, 11, 13, 14, 16]
+            vec![1, 3, 11, 13, 14, 16, 23]
         );
     }
 

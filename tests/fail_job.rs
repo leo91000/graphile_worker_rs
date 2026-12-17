@@ -14,5 +14,7 @@ mod error;
 mod panic;
 #[path = "fail_job/permanent.rs"]
 mod permanent;
+#[path = "fail_job/replayed_outcome.rs"]
+mod replayed_outcome;
 #[path = "fail_job/retry_delay.rs"]
 mod retry_delay;

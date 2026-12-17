@@ -82,11 +82,29 @@ pub(crate) async fn job_signal_stream(
         } else {
             &[]
         };
-        config
-            .database
-            .listen_with_channels("jobs:insert", channels)
-            .await
-            .map_err(crate::errors::GraphileWorkerError::from)?
+        let shutdown = config.shutdown_signal.clone().fuse();
+        futures::pin_mut!(shutdown);
+        if shutdown.as_mut().now_or_never().is_some() {
+            None
+        } else {
+            let listen = config
+                .database
+                .listen_with_channels("jobs:insert", channels)
+                .fuse();
+            futures::pin_mut!(listen);
+            futures::select_biased! {
+                _ = shutdown => {
+                    // SQLx 0.9 drops PgListener by asynchronously sending UNLISTEN
+                    // on the same connection. Drain pending setup first so shutdown
+                    // cannot strand an outstanding LISTEN in that cleanup task.
+                    if !config.database.can_cancel_listen() {
+                        let _ = listen.await;
+                    }
+                    None
+                }
+                result = listen => result.map_err(crate::errors::GraphileWorkerError::from)?,
+            }
+        }
     } else {
         None
     };
@@ -178,7 +196,7 @@ mod tests {
     use std::fmt;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     };
 
     use futures::{stream, FutureExt, StreamExt};
@@ -192,6 +210,8 @@ mod tests {
     #[derive(Clone, Default)]
     struct ListenCountingDriver {
         listen_calls: Arc<AtomicUsize>,
+        cancellable: bool,
+        pending_listen: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
     }
 
     impl ListenCountingDriver {
@@ -233,12 +253,22 @@ mod tests {
             Box::pin(async { Err(DbError::new("transactions are unavailable")) })
         }
 
+        fn can_cancel_listen(&self) -> bool {
+            self.cancellable
+        }
+
         fn listen<'a>(
             &'a self,
             _channel: &'a str,
         ) -> BoxFuture<'a, std::result::Result<Option<NotificationStream>, DbError>> {
             self.listen_calls.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Err(DbError::new("listen should not be called")) })
+            let pending = self.pending_listen.lock().unwrap().take();
+            Box::pin(async {
+                if let Some(pending) = pending {
+                    let _ = pending.await;
+                }
+                Err(DbError::new("listen failed"))
+            })
         }
     }
 
@@ -328,6 +358,79 @@ mod tests {
         .await;
 
         assert!(result.is_err());
+        assert_eq!(driver.listen_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_before_subscription_skips_listen() {
+        let driver = ListenCountingDriver::default();
+        let stream = job_signal_stream(JobSignalStreamConfig::new(
+            Database::new(driver.clone()),
+            Duration::from_secs(60),
+            true,
+            futures::future::ready(()).boxed().shared(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(driver.listen_calls(), 0);
+        futures::pin_mut!(stream);
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_pending_listen_and_ends_the_signal_stream() {
+        let (listen, pending_listen) = tokio::sync::oneshot::channel();
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let driver = ListenCountingDriver {
+            cancellable: true,
+            ..Default::default()
+        };
+        *driver.pending_listen.lock().unwrap() = Some(pending_listen);
+
+        let stream = job_signal_stream(JobSignalStreamConfig::new(
+            Database::new(driver.clone()),
+            Duration::from_secs(60),
+            true,
+            async move { shutdown.await.unwrap() }.boxed().shared(),
+        ));
+        futures::pin_mut!(stream);
+        assert!(futures::poll!(&mut stream).is_pending());
+        assert_eq!(driver.listen_calls(), 1);
+        assert!(!listen.is_closed());
+
+        stop.send(()).unwrap();
+        let stream = tokio::time::timeout(Duration::from_secs(1), stream)
+            .await
+            .expect("shutdown should not wait for LISTEN")
+            .unwrap();
+        assert!(listen.is_closed(), "the pending subscription was dropped");
+        futures::pin_mut!(stream);
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_uninterruptible_listen_and_ignores_its_late_error() {
+        let (listen, pending_listen) = tokio::sync::oneshot::channel();
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let driver = ListenCountingDriver::default();
+        *driver.pending_listen.lock().unwrap() = Some(pending_listen);
+        let setup = job_signal_stream(JobSignalStreamConfig::new(
+            Database::new(driver.clone()),
+            Duration::from_secs(60),
+            true,
+            async move { shutdown.await.unwrap() }.boxed().shared(),
+        ));
+        futures::pin_mut!(setup);
+        assert!(futures::poll!(&mut setup).is_pending());
+        stop.send(()).unwrap();
+        assert!(futures::poll!(&mut setup).is_pending());
+        listen.send(()).unwrap();
+        let stream = tokio::time::timeout(Duration::from_secs(1), setup)
+            .await
+            .unwrap()
+            .unwrap();
+        futures::pin_mut!(stream);
+        assert!(stream.next().await.is_none());
         assert_eq!(driver.listen_calls(), 1);
     }
 

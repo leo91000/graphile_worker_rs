@@ -44,6 +44,15 @@ impl DbError {
         }
     }
 
+    /// Retains the server diagnostic and records where the disconnect occurred.
+    #[cfg(any(feature = "driver-sqlx", feature = "driver-tokio-postgres", test))]
+    pub(crate) fn at_pool_acquisition(mut self) -> Self {
+        if matches!(self.code(), Some("57P01" | "57P02" | "57P05")) {
+            self.connection_failure = true;
+        }
+        self
+    }
+
     /// Whether a driver proved this error happened before sending a statement.
     pub fn is_connection_failure(&self) -> bool {
         self.connection_failure
@@ -58,6 +67,11 @@ impl DbError {
         while let Some(error) = source {
             if let Some(error) = error.downcast_ref::<std::io::Error>() {
                 match error.kind() {
+                    std::io::ErrorKind::ConnectionRefused => return Some("ECONNREFUSED"),
+                    std::io::ErrorKind::ConnectionReset => return Some("ECONNRESET"),
+                    std::io::ErrorKind::BrokenPipe => return Some("EPIPE"),
+                    std::io::ErrorKind::UnexpectedEof => return Some("EOF"),
+                    std::io::ErrorKind::NetworkUnreachable => return Some("ENETUNREACH"),
                     std::io::ErrorKind::HostUnreachable => return Some("EHOSTUNREACH"),
                     std::io::ErrorKind::TimedOut => return Some("ETIMEDOUT"),
                     _ => {}

@@ -9,7 +9,7 @@ use crate::connection::MigrationConnection;
 use crate::error::MigrateError;
 use crate::hooks::{MigrationHooks, MigrationPhase, MigrationRun};
 use crate::pg_version::check_postgres_version;
-use crate::sql::{MigrationExecuteExt, GRAPHILE_WORKER_MIGRATIONS};
+use crate::sql::{validate_migration_schema, MigrationExecuteExt, GRAPHILE_WORKER_MIGRATIONS};
 use crate::state::{get_last_migration, read_last_migration};
 use crate::GraphileWorkerMigration;
 
@@ -35,6 +35,7 @@ pub async fn migrate_with_hooks(
 ) -> Result<(), MigrateError> {
     let database = database.into();
     let schema = schema.into();
+    validate_migration_schema(&schema)?;
     let connection = if hooks.is_empty() {
         MigrationConnection::Pooled(&database)
     } else {

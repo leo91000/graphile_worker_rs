@@ -238,7 +238,7 @@ async fn failure_batcher_falls_back_after_shutdown() {
     for has_queue in [false, true] {
         let schema = setup_schema(&pg_pool, "failure_fallback").await;
         let utils = crate::worker_utils::client::WorkerUtils::new(pg_pool.clone(), schema.clone());
-        let job = utils
+        utils
             .add_raw_job(
                 "failure_fallback_job",
                 serde_json::json!({}),
@@ -249,15 +249,25 @@ async fn failure_batcher_falls_back_after_shutdown() {
             )
             .await
             .expect("Failed to add failure fallback job");
-        let job_id = *job.id();
-        safe_query(format!(
-            "UPDATE {schema}._private_jobs SET locked_by = $1, locked_at = now() WHERE id = $2"
-        ))
-        .bind("worker")
-        .bind(job_id)
-        .execute(&pg_pool)
+        let tasks = graphile_worker_queries::task_identifiers::get_tasks_details(
+            &pg_pool,
+            &schema,
+            vec!["failure_fallback_job".into()],
+        )
         .await
-        .expect("Failed to lock failure fallback job");
+        .unwrap();
+        let job = graphile_worker_queries::get_job::get_job(
+            &pg_pool,
+            &tasks,
+            &schema,
+            "worker",
+            &[],
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("Failed to claim failure fallback job");
+        let job_id = *job.id();
         let hook_count = Arc::new(AtomicUsize::new(0));
 
         let wakeup = Arc::new(crate::queue_wakeup::QueueWakeup::default());
@@ -567,6 +577,85 @@ async fn worker_reports_direct_failure_after_batcher_shutdown() {
     pg_pool.close().await;
 }
 
+/// A skipped stale request cannot emit a hook or pulse its still-locked queue.
+#[tokio::test]
+async fn stale_failure_in_mixed_batch_and_closed_fallback_is_silent() {
+    let Some(pool) = database_pool() else {
+        return;
+    };
+    let schema = setup_schema(&pool, "stale_failure").await;
+    let utils = crate::worker_utils::client::WorkerUtils::new(pool.clone(), schema.clone());
+    for name in ["stale", "current"] {
+        utils
+            .add_raw_job(
+                "mixed_failure",
+                serde_json::json!({}),
+                crate::JobSpec {
+                    queue_name: Some(name.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let tasks = graphile_worker_queries::task_identifiers::get_tasks_details(
+        &pool,
+        &schema,
+        vec!["mixed_failure".into()],
+    )
+    .await
+    .unwrap();
+    let jobs = graphile_worker_queries::batch_get_jobs::batch_get_jobs(
+        &pool,
+        &tasks,
+        &schema,
+        "worker",
+        &[],
+        2,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(jobs.len(), 2);
+    safe_query(format!(
+        "UPDATE {schema}._private_jobs SET locked_at = locked_at + interval '1 second' WHERE id = $1"
+    ))
+    .bind(jobs[0].id())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let failed = Arc::new(AtomicUsize::new(0));
+    let wakeup = Arc::new(crate::queue_wakeup::QueueWakeup::default());
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let batcher = FailureBatcher::new(
+        Duration::from_secs(60),
+        pool.clone(),
+        schema.clone(),
+        "worker".into(),
+        failure_hooks(failed.clone()),
+        async move { shutdown.await.unwrap() }.boxed().shared(),
+        wakeup.clone(),
+    );
+    let request = |index: usize| FailureRequest {
+        job: Arc::new(jobs[index].clone()),
+        error: "handler failed".into(),
+        will_retry: true,
+    };
+    batcher.fail(request(0)).await.unwrap();
+    batcher.fail(request(1)).await.unwrap();
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), batcher.await_shutdown())
+        .await
+        .unwrap();
+    assert_eq!(failed.load(Ordering::SeqCst), 1);
+    assert_eq!(wakeup.next().now_or_never(), Some(1));
+    batcher.fail(request(0)).await.unwrap();
+    assert_eq!(failed.load(Ordering::SeqCst), 1);
+    assert!(wakeup.next().now_or_never().is_none());
+    drop_schema(&pool, &schema).await;
+    pool.close().await;
+}
+
 /// A rejected batch falls back per job, emitting hooks and unlocking only persisted failures.
 #[tokio::test]
 async fn failure_batch_fallback_preserves_partial_persistence() {
@@ -576,36 +665,39 @@ async fn failure_batch_fallback_preserves_partial_persistence() {
     for has_queue in [false, true] {
         let schema = setup_schema(&pg_pool, "failure_partial").await;
         let utils = crate::worker_utils::client::WorkerUtils::new(pg_pool.clone(), schema.clone());
-        let mut jobs = Vec::new();
         for poison in [true, false] {
-            jobs.push(
-                utils
-                    .add_raw_job(
-                        "failure_partial_job",
-                        serde_json::json!({"poison": poison}),
-                        crate::JobSpec {
-                            queue_name: has_queue.then(|| format!("failure_partial_{poison}")),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .unwrap(),
-            );
+            utils
+                .add_raw_job(
+                    "failure_partial_job",
+                    serde_json::json!({"poison": poison}),
+                    crate::JobSpec {
+                        queue_name: has_queue.then(|| format!("failure_partial_{poison}")),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
         }
-        safe_query(format!(
-            "UPDATE {schema}._private_jobs SET locked_by='worker', locked_at=now(), attempts=1"
-        ))
-        .execute(&pg_pool)
+        let tasks = graphile_worker_queries::task_identifiers::get_tasks_details(
+            &pg_pool,
+            &schema,
+            vec!["failure_partial_job".into()],
+        )
         .await
         .unwrap();
-        if has_queue {
-            safe_query(format!(
-                "UPDATE {schema}._private_job_queues SET locked_by='worker', locked_at=now()"
-            ))
-            .execute(&pg_pool)
-            .await
-            .unwrap();
-        }
+        let jobs = graphile_worker_queries::batch_get_jobs::batch_get_jobs(
+            &pg_pool,
+            &tasks,
+            &schema,
+            "worker",
+            &[],
+            2,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs.iter().all(|job| *job.attempts() == 1));
         safe_query(format!("CREATE SEQUENCE {schema}.rejected_updates"))
             .execute(&pg_pool)
             .await
@@ -661,8 +753,8 @@ async fn failure_batch_fallback_preserves_partial_persistence() {
             1,
             "only persisted failure emits a hook"
         );
-        for (i, job) in jobs.iter().enumerate() {
-            let persisted = i == 1;
+        for job in &jobs {
+            let persisted = job.payload()["poison"] == false;
             let row: (Option<String>, Option<String>, bool) = safe_query_as(format!(
                 "SELECT last_error,locked_by,locked_at IS NOT NULL FROM {schema}._private_jobs WHERE id=$1"
             )).bind(job.id()).fetch_one(&pg_pool).await.unwrap();
@@ -807,4 +899,128 @@ async fn partial_completion_only_wakes_after_named_persistence() {
     assert_eq!(queue, (true, true));
     drop_schema(&pg_pool, &schema).await;
     pg_pool.close().await;
+}
+
+/// Simulate a connection failure after PostgreSQL commits a real failure batch.
+#[derive(Debug)]
+struct LostBatchReply(graphile_worker_database::Database);
+
+impl graphile_worker_database::DbExecutor for LostBatchReply {
+    fn execute<'a>(
+        &'a self,
+        sql: &'a str,
+        params: graphile_worker_database::DbParams,
+    ) -> graphile_worker_database::BoxFuture<'a, Result<u64, graphile_worker_database::DbError>>
+    {
+        self.0.execute(sql, params)
+    }
+
+    fn fetch_all<'a>(
+        &'a self,
+        sql: &'a str,
+        params: graphile_worker_database::DbParams,
+    ) -> graphile_worker_database::BoxFuture<
+        'a,
+        Result<Vec<graphile_worker_database::DbRow>, graphile_worker_database::DbError>,
+    > {
+        Box::pin(async move {
+            let rows = self.0.fetch_all(sql, params).await?;
+            if sql.contains("UPDATE") {
+                return Err(graphile_worker_database::DbError::new(
+                    "lost commit response",
+                ));
+            }
+            Ok(rows)
+        })
+    }
+}
+
+impl graphile_worker_database::DatabaseDriver for LostBatchReply {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn begin(
+        &self,
+    ) -> graphile_worker_database::BoxFuture<
+        '_,
+        Result<graphile_worker_database::DbTransaction, graphile_worker_database::DbError>,
+    > {
+        Box::pin(self.0.begin())
+    }
+
+    fn listen<'a>(
+        &'a self,
+        channel: &'a str,
+    ) -> graphile_worker_database::BoxFuture<
+        'a,
+        Result<
+            Option<graphile_worker_database::NotificationStream>,
+            graphile_worker_database::DbError,
+        >,
+    > {
+        Box::pin(self.0.listen(channel))
+    }
+}
+
+#[tokio::test]
+async fn lost_failure_reply_confirms_only_the_original_commit() {
+    let Some(pool) = database_pool() else { return };
+    let schema = setup_schema(&pool, "lost_failure").await;
+    let utils = crate::worker_utils::client::WorkerUtils::new(pool.clone(), schema.clone());
+    utils
+        .add_raw_job(
+            "lost_failure",
+            serde_json::json!({}),
+            crate::JobSpec {
+                queue_name: Some("named".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tasks = graphile_worker_queries::task_identifiers::get_tasks_details(
+        &pool,
+        &schema,
+        vec!["lost_failure".into()],
+    )
+    .await
+    .unwrap();
+    let job = Arc::new(
+        graphile_worker_queries::get_job::get_job(&pool, &tasks, &schema, "worker", &[], None)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let database = graphile_worker_database::Database::new(LostBatchReply((&pool).into()));
+    let failed = Arc::new(AtomicUsize::new(0));
+    let wakeup = Arc::new(crate::queue_wakeup::QueueWakeup::default());
+    for first in [true, false] {
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let batcher = FailureBatcher::new(
+            Duration::from_secs(60),
+            database.clone(),
+            schema.clone(),
+            "worker".into(),
+            failure_hooks(failed.clone()),
+            async move { shutdown.await.unwrap() }.boxed().shared(),
+            wakeup.clone(),
+        );
+        batcher
+            .fail(FailureRequest {
+                job: job.clone(),
+                error: "identical failure".into(),
+                will_retry: true,
+            })
+            .await
+            .unwrap();
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), batcher.await_shutdown())
+            .await
+            .unwrap();
+        assert_eq!(failed.load(Ordering::SeqCst), 1);
+        assert_eq!(wakeup.next().now_or_never(), first.then_some(1));
+    }
+    drop_schema(&pool, &schema).await;
+    pool.close().await;
 }

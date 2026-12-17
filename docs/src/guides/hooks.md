@@ -210,6 +210,7 @@ Cron scheduling also has observer hooks:
 | Hook | Context highlights | Type |
 | --- | --- | --- |
 | `CronTick` | `timestamp`, `crontabs` | observer |
+| `CronBackfill` | selected entries and persisted scheduling history | observer |
 | `CronJobScheduled` | `crontab`, `scheduled_at` | observer |
 | `BeforeJobSchedule` | `identifier`, `payload`, `spec` | interceptor |
 
@@ -226,6 +227,12 @@ Local queue hooks observe the in-process queue used by a worker.
 | `LocalQueueRefetchDelayStart` | `worker_id`, `duration`, `threshold`, `abort_threshold` | observer |
 | `LocalQueueRefetchDelayAbort` | `worker_id`, `count`, `abort_threshold` | observer |
 | `LocalQueueRefetchDelayExpired` | `worker_id` | observer |
+
+A successful fetch emits `LocalQueueGetJobsComplete` even if it fetched zero
+jobs. `LocalQueueReturnJobs` runs after PostgreSQL acknowledges a non-empty return
+of unclaimed jobs. `LocalQueueSetMode` reports transitions such as switching
+from polling to waiting. TTL expiry and explicit release set their state
+directly, so use the return hook to count jobs handed back to PostgreSQL.
 
 The local queue mode values are `Starting`, `Polling`, `Waiting`,
 `TtlExpired`, and `Released`.

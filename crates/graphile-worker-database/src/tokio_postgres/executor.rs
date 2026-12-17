@@ -15,7 +15,7 @@ impl From<::tokio_postgres::Error> for DbError {
 }
 
 impl From<deadpool_postgres::PoolError> for DbError {
-    /// Preserves backend causes and marks only known acquisition-time I/O faults.
+    /// Preserves backend causes and marks known acquisition-time connection faults.
     fn from(error: deadpool_postgres::PoolError) -> Self {
         let failure = match &error {
             deadpool_postgres::PoolError::Timeout(_) => {
@@ -25,7 +25,7 @@ impl From<deadpool_postgres::PoolError> for DbError {
                 Some(code) => DbError::connection_failure(error.to_string(), code),
                 None => match &error {
                     deadpool_postgres::PoolError::Backend(source) => {
-                        DbError::tokio_postgres_diagnostic(source)
+                        DbError::tokio_postgres_diagnostic(source).at_pool_acquisition()
                     }
                     _ => DbError::new(error.to_string()),
                 },

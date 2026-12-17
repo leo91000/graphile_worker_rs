@@ -6,7 +6,7 @@ use serde_json::Value;
 use tracing::{error, warn};
 
 use crate::batcher::FailureRequest;
-use graphile_worker_queries::fail_job::single::fail_job;
+use graphile_worker_queries::fail_job::single::fail_job_if_owned;
 
 use super::super::errors::{ReleaseJobError, RunJobError};
 use super::super::recovery_release::recover_shutdown_aborted_job;
@@ -45,7 +45,9 @@ pub(super) async fn release_failed_job(
         }
     }
 
-    persist_failed_job(&job, worker, &persisted_error, replacement_payload).await?;
+    if !persist_failed_job(&job, worker, &persisted_error, replacement_payload).await? {
+        return Ok(());
+    }
     if job.job_queue_id().is_some() {
         worker.queue_wakeup.wake(1);
     }
@@ -84,8 +86,8 @@ async fn persist_failed_job(
     worker: &WorkerRunner,
     error: &str,
     replacement_payload: Option<Value>,
-) -> Result<(), ReleaseJobError> {
-    if let Err(source) = fail_job(
+) -> Result<bool, ReleaseJobError> {
+    fail_job_if_owned(
         &worker.database,
         job,
         &worker.schema,
@@ -94,15 +96,13 @@ async fn persist_failed_job(
         replacement_payload,
     )
     .await
-    {
-        error!(error = ?source, job_id = job.id(), "Failed to persist failed job");
-        return Err(ReleaseJobError {
+    .map_err(|source| {
+        error!(error = ?source, job_id = *job.id(), "Failed to persist failed job");
+        ReleaseJobError {
             job_id: *job.id(),
             source,
-        });
-    }
-
-    Ok(())
+        }
+    })
 }
 
 /// Emits the retryable or terminal hook after a failure has been persisted.
