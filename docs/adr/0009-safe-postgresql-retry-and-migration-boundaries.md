@@ -46,21 +46,29 @@ Upstream [#668](https://github.com/graphile/worker/pull/668) makes Node client
 release idempotent while LISTEN is in flight. The Rust runner selects shutdown
 during initial subscription. Tokio-postgres owns each connection task through
 a join set and cancellation closes the socket, including during reconnect.
-The SQLx listener uses a one-connection child pool with a permit from the
-application pool and inherits its PostgreSQL connection options, initialization
-and admission callbacks. When the main pool is already at its maximum size,
-the driver first closes one checked-out connection to free a server slot.
-SQLx 0.9 exposes the child pool and explicit handoff through its
-`PoolOptions::parent` and `PoolConnection::return_to_pool` methods. Both
-are hidden in rustdoc and require rechecking when updating SQLx.
+With a nonzero `min_connections`, SQLx can refill the parent pool based
+on its physical connection count even while a child owns a parent permit.
+These pools use `PgListener::connect_with` directly on the supplied pool.
+This keeps the physical listener lease visible to the reaper and uses the
+application's ordinary connection callbacks. SQLx owns the subscription
+and asynchronous UNLISTEN cleanup on this path.
 
-Subscription uses a checked-out connection marked for closure during
-cancellation. Executing LISTEN outside the initialization callback preserves
-server diagnostics. After successful subscription the driver returns the
-connection to the private idle queue and checks it out through `PgListener`.
-It verifies all channels after checkout because callbacks can reset sessions.
-A lost socket repeats the handshake. Closing the application pool ends the
-listener stream.
+With the default zero minimum, a one-connection child pool borrows a permit
+from the application pool and inherits its connection options and callbacks.
+When the main pool has reached its maximum size, the worker first closes
+one checked-out connection to free a server slot. SQLx 0.9 exposes the
+child pool and explicit handoff through `PoolOptions::parent` and
+`PoolConnection::return_to_pool`. Both are hidden in rustdoc and require
+rechecking when updating SQLx.
+
+The initial LISTEN and the subscription check after a release and checkout
+each run under a separate close-on-drop lease. A stalled response during
+either operation can be cancelled without waiting for UNLISTEN. Executing
+LISTEN outside connection initialization preserves PostgreSQL diagnostics.
+The driver checks all requested channels because callbacks can reset sessions.
+Only after the check does it transfer the connection to `PgListener`.
+A lost socket repeats the handshake. Closing the application pool ends
+the listener stream.
 
 Upstream [#671](https://github.com/graphile/worker/pull/671) rejects several
 characters in configured schema names. Rust retains PostgreSQL identifier

@@ -214,42 +214,56 @@ async fn sqlx_can_disable_persistent_statements_including_transactions() {
 #[cfg(feature = "driver-sqlx")]
 #[tokio::test]
 async fn sqlx_cancels_stalled_listener_setup() {
-    exercise_cancelled_listener(|url| {
-        let options: ::sqlx::postgres::PgConnectOptions = url.as_str().parse().unwrap();
-        Database::from(
-            ::sqlx::postgres::PgPoolOptions::new()
-                .max_connections(1)
-                .connect_lazy_with(options),
+    for verify in [false, true] {
+        exercise_cancelled_listener(
+            |url| {
+                let options: ::sqlx::postgres::PgConnectOptions = url.as_str().parse().unwrap();
+                Database::from(
+                    ::sqlx::postgres::PgPoolOptions::new()
+                        .max_connections(1)
+                        .connect_lazy_with(options),
+                )
+            },
+            verify,
         )
-    })
-    .await;
+        .await;
+    }
 }
 
 #[cfg(feature = "driver-tokio-postgres")]
 #[tokio::test]
 async fn tokio_postgres_cancels_stalled_listener_setup() {
-    exercise_cancelled_listener(|url| {
-        Database::from(TokioPostgresDatabase::from_url(&url, 1).unwrap())
-    })
+    exercise_cancelled_listener(
+        |url| Database::from(TokioPostgresDatabase::from_url(&url, 1).unwrap()),
+        false,
+    )
     .await;
 }
 
 /// Withhold the server's reply to LISTEN. A separate PostgreSQL session
 /// identifies the request so the relay can pass encrypted traffic unchanged.
-async fn exercise_cancelled_listener(create_database: impl Fn(String) -> Database) {
+async fn exercise_cancelled_listener(create_database: impl Fn(String) -> Database, verify: bool) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::oneshot;
 
     let observer = create_database(database_url());
     let channel = unique_channel("stalled_listener");
-    let listen_sql = format!(
-        "LISTEN {}",
-        graphile_worker_database::escape_identifier(&channel)
-    );
+    let listen_sql = if verify {
+        "SELECT NOT EXISTS (%pg_catalog.pg_listening_channels()%".to_owned()
+    } else {
+        format!(
+            "LISTEN {}",
+            graphile_worker_database::escape_identifier(&channel)
+        )
+    };
     let mut upstream = url::Url::parse(&database_url()).unwrap();
     let host = upstream.host_str().unwrap().to_string();
     let port = upstream.port().unwrap_or(5432);
+    upstream
+        .query_pairs_mut()
+        .append_pair("application_name", &channel);
+    let application_name = channel.clone();
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     // Keep localhost as the TLS certificate name in the TLS-only CI fixture.
     if host != "localhost" {
@@ -270,8 +284,8 @@ async fn exercise_cancelled_listener(create_database: impl Fn(String) -> Databas
                 let read = server_read.read(&mut bytes).await.unwrap();
                 assert_ne!(read, 0, "server closed before replying to LISTEN");
                 let row = observer.fetch_one(
-                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE query = $1) AS listening",
-                    vec![DbValue::Text(listen_sql.clone())].into(),
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE query LIKE $1 AND application_name = $2) AS listening",
+                    vec![DbValue::Text(listen_sql.clone()), DbValue::Text(application_name.clone())].into(),
                 ).await.unwrap();
                 if row.try_get::<bool>("listening").unwrap() {
                     listen_seen.send(()).unwrap();
@@ -303,6 +317,12 @@ async fn exercise_cancelled_listener(create_database: impl Fn(String) -> Databas
         .await
         .expect("cancellation retained the stalled listener socket")
         .unwrap();
+    #[cfg(feature = "driver-sqlx")]
+    if let Some(driver) = database.downcast_ref::<SqlxDatabase>() {
+        tokio::time::timeout(Duration::from_secs(5), driver.pool().close())
+            .await
+            .expect("cancelled listener retained its parent pool permit");
+    }
 }
 
 #[cfg(feature = "driver-sqlx")]
@@ -490,4 +510,73 @@ async fn sqlx_listener_rejects_a_partially_reset_subscription() {
         .expect("a reset subscription must not silently lose a channel");
     assert!(error.to_string().contains("lost its subscriptions"));
     pool.close().await;
+}
+
+#[cfg(feature = "driver-sqlx")]
+#[tokio::test]
+async fn sqlx_minimum_refill_counts_the_listener_in_the_physical_limit() {
+    let observer = ::sqlx::PgPool::connect(&database_url()).await.unwrap();
+    let name = unique_channel("listener_refill");
+    let options = database_url()
+        .parse::<::sqlx::postgres::PgConnectOptions>()
+        .unwrap()
+        .application_name(&name);
+    let pool = ::sqlx::postgres::PgPoolOptions::new()
+        .min_connections(2)
+        .max_connections(2)
+        .idle_timeout(Duration::from_millis(100))
+        .max_lifetime(None)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let database = Database::from(&pool);
+    let channel = unique_channel("refill_channel");
+    let mut stream = database.listen(&channel).await.unwrap().unwrap();
+    let initial: i32 = ::sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let gone: bool = ::sqlx::query_scalar(
+                "SELECT NOT EXISTS(SELECT FROM pg_stat_activity WHERE pid = $1)",
+            )
+            .bind(initial)
+            .fetch_one(&observer)
+            .await
+            .unwrap();
+            if gone && pool.num_idle() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("idle connection was not reaped and replaced");
+    let _lease = pool.acquire().await.unwrap();
+    let count: i64 =
+        ::sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE application_name = $1")
+            .bind(&name)
+            .fetch_one(&observer)
+            .await
+            .unwrap();
+    assert_eq!(
+        count, 2,
+        "listener and application connections must fit the limit"
+    );
+    ::sqlx::query("SELECT pg_notify($1, 'refilled')")
+        .bind(channel)
+        .execute(&observer)
+        .await
+        .unwrap();
+    let notification = tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(notification.payload, "refilled");
+    drop(_lease);
+    drop(stream);
+    pool.close().await;
+    observer.close().await;
 }

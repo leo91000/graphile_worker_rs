@@ -4,10 +4,21 @@ use sqlx::{Executor, PgPool};
 
 use crate::{escape_identifier, DbError, Notification, NotificationStream};
 
-/// Borrow a permit from the application pool, with the same connection and
-/// admission callbacks. The private idle queue lets us hand the subscribed
-/// session to PgListener without another caller taking that session.
+/// Keep a listener within the application pool's connection budget. Pools
+/// with a nonzero minimum must track the physical lease for their reaper.
 async fn connect(pool: &PgPool, channels: &[String]) -> Result<PgListener, DbError> {
+    // A nonzero minimum can refill the parent's physical connections even
+    // with a semaphore permit lent to a child. Keep this lease in the parent
+    // itself so maintenance also counts it against max_connections.
+    if pool.options().get_min_connections() > 0 {
+        let mut listener = PgListener::connect_with(pool).await?;
+        listener
+            .listen_all(channels.iter().map(String::as_str))
+            .await?;
+        listener.eager_reconnect(false);
+        return Ok(listener);
+    }
+
     let listen_sql = channels
         .iter()
         .map(|channel| format!("LISTEN {}", escape_identifier(channel)))
@@ -36,7 +47,10 @@ async fn connect(pool: &PgPool, channels: &[String]) -> Result<PgListener, DbErr
     connection.execute(sqlx::AssertSqlSafe(listen_sql)).await?;
     connection.return_to_pool().await;
 
-    let mut listener = PgListener::connect_with(&child).await?;
+    // Keep ownership of the socket while checking the result of the handoff.
+    // Cancelling verification must close it without waiting for UNLISTEN.
+    let mut verification = child.acquire().await?;
+    verification.close_on_drop();
     // A caller-supplied release callback may discard or reset the session.
     // Reject a lost subscription even if unrelated channels are still active.
     let subscribed: bool = sqlx::query_scalar(
@@ -46,13 +60,15 @@ async fn connect(pool: &PgPool, channels: &[String]) -> Result<PgListener, DbErr
         )",
     )
     .bind(channels)
-    .fetch_one(&mut listener)
+    .fetch_one(&mut *verification)
     .await?;
     if !subscribed {
         return Err(DbError::new(
             "listener session lost its subscriptions during pool checkout",
         ));
     }
+    verification.return_to_pool().await;
+    let mut listener = PgListener::connect_with(&child).await?;
     listener.eager_reconnect(false);
     Ok(listener)
 }

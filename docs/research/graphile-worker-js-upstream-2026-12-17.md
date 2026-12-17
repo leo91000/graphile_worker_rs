@@ -260,3 +260,27 @@ upgrade and behavior checks passed 46 tests. On PostgreSQL 18.7, the
 async-std/SQLx and Tokio/tokio-postgres suites passed 57 and 55 tests
 respectively, each skipping the manual benchmark. The combined database
 crate suite passed all 30 tests.
+
+## Third review on PR #591
+
+The review of `368b8b2` found two SQLx listener lifetime problems. An
+isolated minimum-refill test reproduced three physical database sessions
+for a two-connection pool. With a nonzero pool minimum the listener now
+checks out a physical connection from the supplied pool. After an idle
+session was reaped and replaced, the test observed two database sessions
+and received a notification. SQLx owns setup and cleanup for that path.
+
+In the default zero-minimum configuration, the relay also stalled the reply
+to the subscription verification query. Cancelling setup previously left
+the socket open beyond the five-second bound. Verification now runs on
+a close-on-drop lease before the handoff to PgListener. The relay test
+checks both the LISTEN and verification phases, waits for socket closure
+and requires the parent pool to close within the deadline. The combined
+driver contract passed all 16 tests, including both new regressions.
+
+The third review follow-up passed `just lint`, mdBook and `just test-docker`
+with 595 passing tests and seven ignored across 93 suites. The combined
+database crate passed 31 tests on each of PostgreSQL 12.22 and 18.7.
+The async-std/SQLx migration, queue wakeup and shutdown suites passed 36
+tests and skipped the manual benchmark. TLS 1.2 and TLS 1.3 each passed
+24 connector and driver checks.
