@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.6.1](https://github.com/leo91000/graphile_worker_rs/compare/graphile_worker_migrations-v0.6.0...graphile_worker_migrations-v0.6.1) - 2026-12-17
+
+### Added
+
+- synchronize migration hooks and PostgreSQL connections ([#588](https://github.com/leo91000/graphile_worker_rs/pull/588))
+
+### Fixed
+
+- synchronize upstream PostgreSQL retry and shutdown behavior ([#591](https://github.com/leo91000/graphile_worker_rs/pull/591))
+
 ## [0.6.0](https://github.com/leo91000/graphile_worker_rs/compare/graphile_worker_migrations-v0.5.0...graphile_worker_migrations-v0.6.0) - 2026-11-23
 
 ### Added
