@@ -900,3 +900,127 @@ async fn partial_completion_only_wakes_after_named_persistence() {
     drop_schema(&pg_pool, &schema).await;
     pg_pool.close().await;
 }
+
+/// Simulate a connection failure after PostgreSQL commits a real failure batch.
+#[derive(Debug)]
+struct LostBatchReply(graphile_worker_database::Database);
+
+impl graphile_worker_database::DbExecutor for LostBatchReply {
+    fn execute<'a>(
+        &'a self,
+        sql: &'a str,
+        params: graphile_worker_database::DbParams,
+    ) -> graphile_worker_database::BoxFuture<'a, Result<u64, graphile_worker_database::DbError>>
+    {
+        self.0.execute(sql, params)
+    }
+
+    fn fetch_all<'a>(
+        &'a self,
+        sql: &'a str,
+        params: graphile_worker_database::DbParams,
+    ) -> graphile_worker_database::BoxFuture<
+        'a,
+        Result<Vec<graphile_worker_database::DbRow>, graphile_worker_database::DbError>,
+    > {
+        Box::pin(async move {
+            let rows = self.0.fetch_all(sql, params).await?;
+            if sql.contains("UPDATE") {
+                return Err(graphile_worker_database::DbError::new(
+                    "lost commit response",
+                ));
+            }
+            Ok(rows)
+        })
+    }
+}
+
+impl graphile_worker_database::DatabaseDriver for LostBatchReply {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn begin(
+        &self,
+    ) -> graphile_worker_database::BoxFuture<
+        '_,
+        Result<graphile_worker_database::DbTransaction, graphile_worker_database::DbError>,
+    > {
+        Box::pin(self.0.begin())
+    }
+
+    fn listen<'a>(
+        &'a self,
+        channel: &'a str,
+    ) -> graphile_worker_database::BoxFuture<
+        'a,
+        Result<
+            Option<graphile_worker_database::NotificationStream>,
+            graphile_worker_database::DbError,
+        >,
+    > {
+        Box::pin(self.0.listen(channel))
+    }
+}
+
+#[tokio::test]
+async fn lost_failure_reply_confirms_only_the_original_commit() {
+    let Some(pool) = database_pool() else { return };
+    let schema = setup_schema(&pool, "lost_failure").await;
+    let utils = crate::worker_utils::client::WorkerUtils::new(pool.clone(), schema.clone());
+    utils
+        .add_raw_job(
+            "lost_failure",
+            serde_json::json!({}),
+            crate::JobSpec {
+                queue_name: Some("named".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tasks = graphile_worker_queries::task_identifiers::get_tasks_details(
+        &pool,
+        &schema,
+        vec!["lost_failure".into()],
+    )
+    .await
+    .unwrap();
+    let job = Arc::new(
+        graphile_worker_queries::get_job::get_job(&pool, &tasks, &schema, "worker", &[], None)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let database = graphile_worker_database::Database::new(LostBatchReply((&pool).into()));
+    let failed = Arc::new(AtomicUsize::new(0));
+    let wakeup = Arc::new(crate::queue_wakeup::QueueWakeup::default());
+    for first in [true, false] {
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let batcher = FailureBatcher::new(
+            Duration::from_secs(60),
+            database.clone(),
+            schema.clone(),
+            "worker".into(),
+            failure_hooks(failed.clone()),
+            async move { shutdown.await.unwrap() }.boxed().shared(),
+            wakeup.clone(),
+        );
+        batcher
+            .fail(FailureRequest {
+                job: job.clone(),
+                error: "identical failure".into(),
+                will_retry: true,
+            })
+            .await
+            .unwrap();
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), batcher.await_shutdown())
+            .await
+            .unwrap();
+        assert_eq!(failed.load(Ordering::SeqCst), 1);
+        assert_eq!(wakeup.next().now_or_never(), first.then_some(1));
+    }
+    drop_schema(&pool, &schema).await;
+    pool.close().await;
+}

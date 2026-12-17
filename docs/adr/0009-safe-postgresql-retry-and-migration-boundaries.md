@@ -26,6 +26,15 @@ The statement releases only queues associated with changed rows. Batched SQL
 returns the input positions of those rows and workers use them to emit hooks
 and queue wakeups for persisted failures.
 
+A batched failure also stores a random batch identifier and the input position
+in `last_failure_receipt` on each changed row. On an error the query helper
+checks for receipts from this operation. This can recover a lost acknowledgment
+without replaying the write or counting an unrelated stale request as a
+success. Only matching receipts count. An unconfirmed batch still uses the
+existing guarded per-job fallback. Observer delivery remains best effort when
+the database stays unreachable, the row is deleted or a later batch overwrites
+the receipt before confirmation.
+
 Revision 23 initializes existing rows at generation zero and preserves their
 locks and the retirement markers from revision 22. A pre-upgrade snapshot
 without a generation can use the attempt check for a generation-zero row.
@@ -37,12 +46,21 @@ Upstream [#668](https://github.com/graphile/worker/pull/668) makes Node client
 release idempotent while LISTEN is in flight. The Rust runner selects shutdown
 during initial subscription. Tokio-postgres owns each connection task through
 a join set and cancellation closes the socket, including during reconnect.
-SQLx subscribes in a dedicated one-connection pool's connection initialization
-callback, before handing the socket to `PgListener`. Cancellation during
-subscription drops the socket. The pool inherits PostgreSQL connection options
-and the acquisition timeout. Listener sessions obtain session defaults from
-those options. Closing the supplied worker pool ends the listener stream.
-Startup errors before shutdown still propagate through the worker error path.
+The SQLx listener uses a one-connection child pool with a permit from the
+application pool and inherits its PostgreSQL connection options, initialization
+and admission callbacks. When the main pool is already at its maximum size,
+the driver first closes one checked-out connection to free a server slot.
+SQLx 0.9 exposes the child pool and explicit handoff through its
+`PoolOptions::parent` and `PoolConnection::return_to_pool` methods. Both
+are hidden in rustdoc and require rechecking when updating SQLx.
+
+Subscription uses a checked-out connection marked for closure during
+cancellation. Executing LISTEN outside the initialization callback preserves
+server diagnostics. After successful subscription the driver returns the
+connection to the private idle queue and checks it out through `PgListener`.
+It verifies all channels after checkout because callbacks can reset sessions.
+A lost socket repeats the handshake. Closing the application pool ends the
+listener stream.
 
 Upstream [#671](https://github.com/graphile/worker/pull/671) rejects several
 characters in configured schema names. Rust retains PostgreSQL identifier

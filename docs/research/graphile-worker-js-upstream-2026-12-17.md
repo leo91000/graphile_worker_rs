@@ -232,3 +232,31 @@ and the localhost certificate name. A separate PostgreSQL session observes
 the unique LISTEN command in `pg_stat_activity`. The relay withholds the
 response and requires the cancelled client to close the socket. This also
 exercises cancellation after PostgreSQL has accepted the subscription.
+
+Both TLS scripts passed locally for TLS 1.2 and TLS 1.3, with rustls,
+native TLS, and the combined configuration. Each protocol passed 24 checks.
+
+## Second review on PR #591
+
+The review of `c3aef6d` also identified permanent LISTEN errors hidden by
+SQLx acquisition retries, callback and pool capacity differences, and a
+failure hook missed when PostgreSQL committed a batch but the reply was lost.
+The listener now executes LISTEN outside connection initialization and tests
+require the original SQLSTATE for invalid primary and additional channels.
+The listener child pool borrows a permit from the supplied pool and inherits
+its session callbacks. A one-slot test checks the permit and session policy.
+A second test removes one channel during session handoff and requires an
+explicit setup error.
+
+The new revision 23 in this PR also records the last batched failure receipt
+per job. A database wrapper discards the reply after a real batch commit.
+The test requires exactly one hook and named-queue wakeup, even after a
+second call with the same claim and message loses its reply. The receipt
+and delivery limits are in [ADR 0009](../adr/0009-safe-postgresql-retry-and-migration-boundaries.md).
+
+After the second review, `just lint` and mdBook passed. The Docker suite
+passed 594 tests with seven ignored across 93 suites. The PostgreSQL 12.22
+upgrade and behavior checks passed 46 tests. On PostgreSQL 18.7, the
+async-std/SQLx and Tokio/tokio-postgres suites passed 57 and 55 tests
+respectively, each skipping the manual benchmark. The combined database
+crate suite passed all 30 tests.

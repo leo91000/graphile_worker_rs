@@ -51,6 +51,9 @@ pub async fn fail_jobs_with_results(
     } else {
         String::new()
     };
+    // The same claim may already have been failed by another call. Confirm
+    // this particular write by its unique receipt, never by its message.
+    let receipt = format!("{:032x}", rand::random::<u128>());
     let claim_guard = failure_claim_guard("input.attempts", "NULLIF(input.claim_generation, -1)");
     let sql = formatdoc!(
         r#"
@@ -58,6 +61,7 @@ pub async fn fail_jobs_with_results(
                 UPDATE {jobs_table} AS jobs
                 SET
                     last_error = input.error,
+                    last_failure_receipt = $6::text || ':' || input.ordinal::text,
                     run_at = greatest(now(), jobs.run_at) + (exp(least(jobs.attempts, 10)) * interval '1 second'),
                     locked_by = NULL,
                     locked_at = NULL
@@ -74,10 +78,33 @@ pub async fn fail_jobs_with_results(
         jobs_table = tables.jobs,
     );
 
-    let rows = executor
-        .fetch_all(&sql, batch_params(worker_id, jobs))
-        .await?;
-    persisted_requests(rows, jobs.len())
+    match executor
+        .fetch_all(&sql, batch_params(worker_id, jobs, &receipt))
+        .await
+    {
+        Ok(rows) => persisted_requests(rows, jobs.len()),
+        Err(error) => {
+            // When the commit reply was lost, even one receipt proves that
+            // the atomic statement committed. A fresh request has a new token.
+            let check = formatdoc!(
+                r#"
+                    SELECT input.ordinal - 1 AS request_index
+                    FROM unnest($1::bigint[]) WITH ORDINALITY AS input(id, ordinal)
+                    JOIN {jobs_table} AS jobs ON jobs.id = input.id
+                    WHERE jobs.last_failure_receipt = $2::text || ':' || input.ordinal::text
+                "#,
+                jobs_table = tables.jobs,
+            );
+            let params = vec![
+                DbValue::I64Array(jobs.iter().map(|job| *job.job.id()).collect()),
+                DbValue::Text(receipt),
+            ];
+            match executor.fetch_all(&check, params.into()).await {
+                Ok(rows) if !rows.is_empty() => persisted_requests(rows, jobs.len()),
+                _ => Err(error.into()),
+            }
+        }
+    }
 }
 
 fn persisted_requests(rows: Vec<DbRow>, count: usize) -> Result<Vec<bool>> {
@@ -95,7 +122,7 @@ fn persisted_requests(rows: Vec<DbRow>, count: usize) -> Result<Vec<bool>> {
     Ok(persisted)
 }
 
-fn batch_params(worker_id: &str, jobs: &[FailedJob<'_>]) -> DbParams {
+fn batch_params(worker_id: &str, jobs: &[FailedJob<'_>], receipt: &str) -> DbParams {
     vec![
         DbValue::I64Array(jobs.iter().map(|job| *job.job.id()).collect()),
         DbValue::TextArray(jobs.iter().map(|job| job.error.to_string()).collect()),
@@ -110,6 +137,7 @@ fn batch_params(worker_id: &str, jobs: &[FailedJob<'_>]) -> DbParams {
                 .map(|job| job.job.claim_generation().unwrap_or(-1))
                 .collect(),
         ),
+        DbValue::Text(receipt.to_owned()),
     ]
     .into()
 }

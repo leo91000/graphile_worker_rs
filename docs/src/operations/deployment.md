@@ -109,10 +109,12 @@ Use practical sizing:
 - Keep enough pool capacity for polling, job updates, LISTEN/NOTIFY handling,
   recovery, cron scheduling, and any database work done inside job handlers.
 
-SQLx opens a dedicated connection for LISTEN using the worker pool's
-PostgreSQL connection options. Set listener session defaults through those
-options when needed. The worker's query pool still handles job and migration
-queries.
+The SQLx listener borrows one permit from the worker pool for its lifetime.
+Allow enough capacity for job queries alongside the listener. The dedicated
+listener session inherits the pool's connection options and callbacks.
+A release or checkout callback that resets the session or removes a requested
+subscription can prevent listener setup. The driver checks all requested
+channels before starting notification delivery.
 
 The worker polls PostgreSQL when notifications are not enough and for scheduled
 jobs. The default poll interval is one second. Lower intervals can improve

@@ -383,3 +383,111 @@ async fn sqlx_listener_resubscribes_to_every_channel_after_socket_loss() {
     sender.close().await;
     bridge.abort();
 }
+
+#[cfg(feature = "driver-sqlx")]
+#[tokio::test]
+async fn sqlx_listener_preserves_server_errors_for_every_channel() {
+    let pool = ::sqlx::PgPool::connect(&database_url()).await.unwrap();
+    let database = Database::from(&pool);
+    for (primary, additional) in [("", &[][..]), ("valid", &[""][..])] {
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            database.listen_with_channels(primary, additional),
+        )
+        .await
+        .expect("subscription failure must bypass the acquisition retry loop")
+        .err()
+        .expect("empty channel must fail");
+        assert_eq!(error.code(), Some("42601"));
+        assert!(error
+            .to_string()
+            .contains("zero-length delimited identifier"));
+    }
+    pool.close().await;
+}
+
+#[cfg(feature = "driver-sqlx")]
+#[tokio::test]
+async fn sqlx_listener_uses_the_pool_budget_and_initialization_policy() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let initialized = Arc::new(AtomicUsize::new(0));
+    let checked = Arc::new(AtomicUsize::new(0));
+    let pool = ::sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect({
+            let initialized = initialized.clone();
+            move |connection, _| {
+                initialized.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    ::sqlx::query("SET application_name = 'listener_policy'")
+                        .execute(connection)
+                        .await?;
+                    Ok(())
+                })
+            }
+        })
+        .before_acquire({
+            let checked = checked.clone();
+            move |connection, _| {
+                checked.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    ::sqlx::query_scalar(
+                        "SELECT current_setting('application_name') = 'listener_policy'",
+                    )
+                    .fetch_one(connection)
+                    .await
+                })
+            }
+        })
+        .connect(&database_url())
+        .await
+        .unwrap();
+    let before = initialized.load(Ordering::SeqCst);
+    let database = Database::from(&pool);
+    let listener = database
+        .listen(&unique_channel("pool_policy"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(initialized.load(Ordering::SeqCst) > before);
+    assert!(checked.load(Ordering::SeqCst) > 0);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), pool.acquire())
+            .await
+            .is_err()
+    );
+    drop(listener);
+    let connection = tokio::time::timeout(Duration::from_secs(5), pool.acquire())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(connection);
+    pool.close().await;
+}
+
+#[cfg(feature = "driver-sqlx")]
+#[tokio::test]
+async fn sqlx_listener_rejects_a_partially_reset_subscription() {
+    let pool = ::sqlx::postgres::PgPoolOptions::new()
+        .after_release(|connection, _| {
+            Box::pin(async move {
+                ::sqlx::query("UNLISTEN missing_channel")
+                    .execute(connection)
+                    .await?;
+                Ok(true)
+            })
+        })
+        .connect(&database_url())
+        .await
+        .unwrap();
+    let database = Database::from(&pool);
+    let error = database
+        .listen_with_channels("kept_channel", &["missing_channel"])
+        .await
+        .err()
+        .expect("a reset subscription must not silently lose a channel");
+    assert!(error.to_string().contains("lost its subscriptions"));
+    pool.close().await;
+}
