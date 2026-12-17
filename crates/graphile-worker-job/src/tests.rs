@@ -21,7 +21,8 @@ fn test_from_db_job() {
         locked_by: Some("locked_by".to_string()),
         flags: Some(serde_json::json!({})),
         task_id: 1,
-    });
+    })
+    .with_claim_generation(Some(4));
     let task_identifier = "task_identifier".to_string();
     let job = Job::from_db_job(db_job, task_identifier);
     assert_eq!(job.id, 1);
@@ -35,6 +36,7 @@ fn test_from_db_job() {
     assert_eq!(job.revision, 1);
     assert_eq!(job.locked_by, Some("locked_by".to_string()));
     assert_eq!(job.task_id, 1);
+    assert_eq!(*job.claim_generation(), Some(4));
     assert_eq!(job.task_identifier, "task_identifier".to_string());
 }
 
@@ -57,6 +59,7 @@ fn test_from() {
         locked_by: Some("locked_by".to_string()),
         flags: Some(serde_json::json!({})),
         task_id: 1,
+        claim_generation: Some(4),
         task_identifier: "task_identifier".to_string(),
     };
 
@@ -73,6 +76,7 @@ fn test_from() {
     assert_eq!(db_job.revision, 1);
     assert_eq!(db_job.locked_by, Some("locked_by".to_string()));
     assert_eq!(db_job.task_id, 1);
+    assert_eq!(*db_job.claim_generation(), Some(4));
 }
 
 #[test]

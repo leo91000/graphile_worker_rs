@@ -210,3 +210,174 @@ async fn sqlx_can_disable_persistent_statements_including_transactions() {
         pool.close().await;
     }
 }
+
+#[cfg(feature = "driver-sqlx")]
+#[tokio::test]
+async fn sqlx_cancels_stalled_listener_setup() {
+    exercise_cancelled_listener(|url| {
+        let options: ::sqlx::postgres::PgConnectOptions = url.as_str().parse().unwrap();
+        Database::from(
+            ::sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .connect_lazy_with(options),
+        )
+    })
+    .await;
+}
+
+#[cfg(feature = "driver-tokio-postgres")]
+#[tokio::test]
+async fn tokio_postgres_cancels_stalled_listener_setup() {
+    exercise_cancelled_listener(|url| {
+        Database::from(TokioPostgresDatabase::from_url(&url, 1).unwrap())
+    })
+    .await;
+}
+
+/// Relay startup traffic, then withhold the LISTEN request. A stalled server
+/// cannot acknowledge LISTEN or any cleanup query queued behind it.
+async fn exercise_cancelled_listener(create_database: impl FnOnce(String) -> Database) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::oneshot;
+
+    let mut upstream = url::Url::parse(&database_url()).unwrap();
+    let host = upstream.host_str().unwrap().to_string();
+    let port = upstream.port().unwrap_or(5432);
+    upstream
+        .query_pairs_mut()
+        .clear()
+        .append_pair("sslmode", "disable");
+
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    upstream.set_host(Some("127.0.0.1")).unwrap();
+    upstream
+        .set_port(Some(proxy.local_addr().unwrap().port()))
+        .unwrap();
+    let (listen_seen, pending) = oneshot::channel();
+    let bridge = tokio::spawn(async move {
+        let (client, _) = proxy.accept().await.unwrap();
+        let server = TcpStream::connect((host.as_str(), port)).await.unwrap();
+        let (mut client_read, mut client_write) = client.into_split();
+        let (mut server_read, mut server_write) = server.into_split();
+        let relay = async {
+            let mut recent = Vec::new();
+            let mut bytes = [0; 4096];
+            loop {
+                let read = client_read.read(&mut bytes).await.unwrap();
+                assert_ne!(read, 0, "client closed before reaching LISTEN");
+                recent.extend_from_slice(&bytes[..read]);
+                if recent
+                    .windows(b"LISTEN ".len())
+                    .any(|part| part == b"LISTEN ")
+                {
+                    break;
+                }
+                let tail = recent.len().saturating_sub(b"LISTEN ".len() - 1);
+                recent.drain(..tail);
+                server_write.write_all(&bytes[..read]).await.unwrap();
+            }
+            listen_seen.send(()).unwrap();
+            while client_read.read(&mut bytes).await.unwrap() != 0 {}
+        };
+        tokio::select! {
+            _ = relay => {},
+            result = tokio::io::copy(&mut server_read, &mut client_write) => {
+                panic!("server stopped during the listener test: {result:?}");
+            }
+        }
+    });
+
+    let database = create_database(upstream.to_string());
+    let mut listen = Box::pin(database.listen("stalled_listener"));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = &mut listen => panic!("LISTEN finished before the proxy stalled it: {:?}", result.err()),
+            observed = pending => observed.unwrap(),
+        }
+    }).await.expect("LISTEN request did not reach the proxy");
+    drop(listen);
+    tokio::time::timeout(Duration::from_secs(5), bridge)
+        .await
+        .expect("cancellation retained the stalled listener socket")
+        .unwrap();
+}
+
+#[cfg(feature = "driver-sqlx")]
+#[tokio::test]
+async fn sqlx_listener_resubscribes_to_every_channel_after_socket_loss() {
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::oneshot;
+
+    let mut url = url::Url::parse(&database_url()).unwrap();
+    let host = url.host_str().unwrap().to_string();
+    let port = url.port().unwrap_or(5432);
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    url.set_host(Some("127.0.0.1")).unwrap();
+    url.set_port(Some(proxy.local_addr().unwrap().port()))
+        .unwrap();
+    let (disconnect, disconnected) = oneshot::channel();
+    let (reconnected, connection_accepted) = oneshot::channel();
+    let bridge = tokio::spawn(async move {
+        let (mut client, _) = proxy.accept().await.unwrap();
+        let mut server = TcpStream::connect((host.as_str(), port)).await.unwrap();
+        tokio::select! {
+            result = tokio::io::copy_bidirectional(&mut client, &mut server) => {
+                panic!("unexpected initial disconnect: {result:?}");
+            }
+            result = disconnected => result.unwrap(),
+        }
+        drop((client, server));
+
+        let (mut client, _) = proxy.accept().await.unwrap();
+        let mut server = TcpStream::connect((host.as_str(), port)).await.unwrap();
+        reconnected.send(()).unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+    });
+
+    let sender = ::sqlx::PgPool::connect(&database_url()).await.unwrap();
+    let pool = ::sqlx::PgPool::connect_lazy(url.as_str()).unwrap();
+    let database = Database::from(&pool);
+    let primary = unique_channel("sqlx_reconnect");
+    let additional = unique_channel("sqlx_reconnect_additional");
+    let mut stream = database
+        .listen_with_channels(&primary, &[&additional])
+        .await
+        .unwrap()
+        .unwrap();
+    disconnect.send(()).unwrap();
+    let notify_on_reconnect = async {
+        connection_accepted.await.unwrap();
+        loop {
+            for channel in [&primary, &additional] {
+                ::sqlx::query("SELECT pg_notify($1, 'reconnected')")
+                    .bind(channel)
+                    .execute(&sender)
+                    .await
+                    .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let receive_both = async {
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.len() < 2 {
+            let item = stream.next().await.unwrap().unwrap();
+            assert_eq!(item.payload, "reconnected");
+            seen.insert(item.channel);
+        }
+        assert_eq!(seen, [primary.clone(), additional.clone()].into());
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            _ = receive_both => {},
+            _ = notify_on_reconnect => unreachable!(),
+        }
+    })
+    .await
+    .expect("SQLx did not resubscribe to both channels");
+    drop(stream);
+    pool.close().await;
+    sender.close().await;
+    bridge.abort();
+}

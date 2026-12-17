@@ -4,7 +4,7 @@ use indoc::formatdoc;
 use crate::errors::Result;
 use graphile_worker_job::Job;
 
-use super::shared::{failure_attempt_guard, single_job_params, FailJobTables};
+use super::shared::{failure_claim_guard, single_job_params, FailJobTables};
 
 /// Persists a failure if this worker still owns the claim.
 pub async fn fail_job(
@@ -54,7 +54,7 @@ async fn fail_unqueued_job(
     params: Vec<DbValue>,
 ) -> Result<bool> {
     let jobs = &tables.jobs;
-    let claim_guard = failure_attempt_guard("$5::int", "$6::text");
+    let claim_guard = failure_claim_guard("$5::int", "$6::bigint");
     let sql = formatdoc!(
         r#"
             update {jobs} as jobs
@@ -77,7 +77,7 @@ async fn fail_queued_job(
     params: Vec<DbValue>,
 ) -> Result<bool> {
     let jobs = &tables.jobs;
-    let claim_guard = failure_attempt_guard("$5::int", "$6::text");
+    let claim_guard = failure_claim_guard("$5::int", "$6::bigint");
     let job_queues = &tables.job_queues;
     let sql = formatdoc!(
         r#"

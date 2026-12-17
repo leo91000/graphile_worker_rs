@@ -1,10 +1,12 @@
-use futures::StreamExt;
-use sqlx::PgPool;
+use futures::{FutureExt, StreamExt};
+use sqlx::postgres::{PgListener, PgPoolOptions};
+use sqlx::{Executor, PgPool};
 
 use super::session::SqlxSession;
 use super::transaction::SqlxTransaction;
 use crate::{
-    Database, DatabaseDriver, DbError, DbExecutor, DbTransaction, Notification, NotificationStream,
+    escape_identifier, Database, DatabaseDriver, DbError, DbExecutor, DbTransaction, Notification,
+    NotificationStream,
 };
 
 #[derive(Clone, Debug)]
@@ -112,10 +114,32 @@ impl DatabaseDriver for SqlxDatabase {
         additional: &'a [&'a str],
     ) -> crate::BoxFuture<'a, Result<Option<NotificationStream>, DbError>> {
         Box::pin(async move {
-            let mut listener = sqlx::postgres::PgListener::connect_with(&self.pool).await?;
-            let channels = std::iter::once(primary).chain(additional.iter().copied());
-            listener.listen_all(channels).await?;
-            let stream = listener.into_stream().map(|result| {
+            let listen_sql = std::iter::once(primary)
+                .chain(additional.iter().copied())
+                .map(|channel| format!("LISTEN {}", escape_identifier(channel)))
+                .collect::<Vec<_>>()
+                .join(";");
+            // Subscribe before PgListener takes ownership. SQLx owns the raw
+            // socket in after_connect, so cancelling a stalled LISTEN drops it
+            // without scheduling PgListener's background UNLISTEN query.
+            let listener_pool = PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(self.pool.options().get_acquire_timeout())
+                .after_connect(move |connection, _| {
+                    let listen_sql = listen_sql.clone();
+                    Box::pin(async move {
+                        connection.execute(sqlx::AssertSqlSafe(listen_sql)).await?;
+                        Ok(())
+                    })
+                })
+                // PgListener runs UNLISTEN on drop. A new lease must subscribe again.
+                .after_release(|_, _| Box::pin(async { Ok(false) }))
+                .connect_lazy_with(self.pool.connect_options().as_ref().clone());
+            let mut closed = self.pool.close_event();
+            let listener = closed
+                .do_until(PgListener::connect_with(&listener_pool))
+                .await??;
+            let notifications = listener.into_stream().map(|result| {
                 result
                     .map(|notification| Notification {
                         channel: notification.channel().to_string(),
@@ -123,6 +147,7 @@ impl DatabaseDriver for SqlxDatabase {
                     })
                     .map_err(Into::into)
             });
+            let stream = notifications.take_until(closed.map(|_| ()));
             Ok(Some(Box::pin(stream) as NotificationStream))
         })
     }

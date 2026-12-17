@@ -4,7 +4,7 @@ use indoc::formatdoc;
 use crate::errors::Result;
 use graphile_worker_job::Job;
 
-use super::shared::{failure_attempt_guard, keyed_run_at, FailJobTables};
+use super::shared::{failure_claim_guard, FailJobTables};
 
 pub struct FailedJob<'a> {
     pub job: &'a Job,
@@ -51,7 +51,7 @@ pub async fn fail_jobs_with_results(
     } else {
         String::new()
     };
-    let claim_guard = failure_attempt_guard("input.attempts", "input.keyed_run_at");
+    let claim_guard = failure_claim_guard("input.attempts", "NULLIF(input.claim_generation, -1)");
     let sql = formatdoc!(
         r#"
             WITH failed AS (
@@ -61,8 +61,8 @@ pub async fn fail_jobs_with_results(
                     run_at = greatest(now(), jobs.run_at) + (exp(least(jobs.attempts, 10)) * interval '1 second'),
                     locked_by = NULL,
                     locked_at = NULL
-                FROM unnest($1::bigint[], $2::text[], $4::int[], $5::text[])
-                    WITH ORDINALITY AS input(id, error, attempts, keyed_run_at, ordinal)
+                FROM unnest($1::bigint[], $2::text[], $4::int[], $5::bigint[])
+                    WITH ORDINALITY AS input(id, error, attempts, claim_generation, ordinal)
                 WHERE jobs.id = input.id
                     AND jobs.locked_by = $3::text
                     AND {claim_guard}
@@ -105,7 +105,11 @@ fn batch_params(worker_id: &str, jobs: &[FailedJob<'_>]) -> DbParams {
                 .map(|job| i32::from(*job.job.attempts()))
                 .collect(),
         ),
-        DbValue::TextArray(jobs.iter().map(|job| keyed_run_at(job.job)).collect()),
+        DbValue::I64Array(
+            jobs.iter()
+                .map(|job| job.job.claim_generation().unwrap_or(-1))
+                .collect(),
+        ),
     ]
     .into()
 }

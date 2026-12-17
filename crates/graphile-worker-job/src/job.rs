@@ -67,6 +67,10 @@ pub struct Job {
     pub(crate) flags: Option<Value>,
     #[builder(default)]
     pub(crate) task_id: i32,
+    /// Database generation of this claim. Job builders and older rows can omit it.
+    #[builder(default, setter(strip_option))]
+    #[cfg_attr(feature = "driver-sqlx", sqlx(default))]
+    pub(crate) claim_generation: Option<i64>,
     #[builder(default, setter(into))]
     pub(crate) task_identifier: String,
 }
@@ -74,7 +78,8 @@ pub struct Job {
 /// Conversion from `Job` to `DbJob`, dropping the task_identifier field
 impl From<Job> for DbJob {
     fn from(job: Job) -> DbJob {
-        DbJob::from_data(job.into_db_job_data())
+        let claim_generation = job.claim_generation;
+        DbJob::from_data(job.into_db_job_data()).with_claim_generation(claim_generation)
     }
 }
 
@@ -89,6 +94,7 @@ impl Job {
     /// The task identifier is used to look up the appropriate handler function
     /// when the job is executed.
     pub fn from_db_job(db_job: DbJob, task_identifier: String) -> Job {
+        let claim_generation = *db_job.claim_generation();
         let db_job = db_job.into_data();
         Job {
             id: db_job.id,
@@ -107,6 +113,7 @@ impl Job {
             locked_by: db_job.locked_by,
             flags: db_job.flags,
             task_id: db_job.task_id,
+            claim_generation,
             task_identifier,
         }
     }

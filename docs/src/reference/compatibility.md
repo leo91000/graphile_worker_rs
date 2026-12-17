@@ -238,3 +238,13 @@ and older Rust workers on a separate schema. The shared
 The marker also records `remove_job` on a locked job and eligible
 `permanently_fail_jobs` operations. Automatic recovery respects those decisions;
 explicit `reschedule_jobs` remains available to retry them deliberately.
+
+## Revision 23 and failure ownership
+
+Revision 23 adds a claim generation to the private jobs table. It advances
+when PostgreSQL assigns a job lock, independent of attempts and the lock
+timestamp. Rust failure writes retain the claimed generation, so rescheduling
+or permanently failing an older running job still lets its current handler
+release ownership. A resumed or repeated failure from a previous claim cannot
+release a newer claim. Existing rows start at generation zero, including any
+locks still held during migration.

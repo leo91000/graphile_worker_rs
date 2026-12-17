@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 use ::tokio_postgres::{AsyncMessage, Client};
-use tokio::sync::{mpsc::UnboundedSender, oneshot};
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::task::JoinSet;
 
 use crate::{escape_identifier, DbError, Notification, NotificationStream};
 
@@ -23,10 +24,10 @@ pub(super) async fn listen(
         .collect::<Vec<_>>()
         .join(";");
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let (client, closed_rx) = connect_listener(&config, &sql, &tx).await?;
+    let listener = connect_listener(&config, &sql, &tx).await?;
 
     drop(tokio::spawn(run_reconnecting_listener(
-        config, sql, tx, client, closed_rx,
+        config, sql, tx, listener,
     )));
 
     let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
@@ -44,21 +45,26 @@ fn next_reconnect_delay(delay: Duration) -> Duration {
     }
 }
 
+struct ListenerConnection {
+    _client: Client,
+    task: JoinSet<()>,
+}
+
 // TLS connectors need cloning; the no-TLS connector also happens to be Copy.
 #[allow(clippy::clone_on_copy)]
 async fn connect_listener(
     config: &ListenerConfig,
     listen_sql: &str,
     tx: &UnboundedSender<Result<Notification, DbError>>,
-) -> Result<(Client, oneshot::Receiver<()>), DbError> {
+) -> Result<ListenerConnection, DbError> {
     // The no-TLS connector is Copy; both TLS connectors require cloning.
     #[allow(clippy::clone_on_copy)]
     let tls = config.tls.clone();
     let (client, connection) = config.config.connect(tls).await?;
-    let (closed_tx, closed_rx) = oneshot::channel();
     let tx = tx.clone();
+    let mut task = JoinSet::new();
 
-    drop(tokio::spawn(async move {
+    task.spawn(async move {
         let mut connection = Box::pin(connection);
 
         while let Some(message) =
@@ -78,31 +84,29 @@ async fn connect_listener(
                 break;
             }
         }
-
-        let _ = closed_tx.send(());
-    }));
+    });
 
     client.batch_execute(listen_sql).await?;
 
-    Ok((client, closed_rx))
+    Ok(ListenerConnection {
+        _client: client,
+        task,
+    })
 }
 
 async fn run_reconnecting_listener(
     config: ListenerConfig,
     listen_sql: String,
     tx: UnboundedSender<Result<Notification, DbError>>,
-    mut client: Client,
-    mut closed_rx: oneshot::Receiver<()>,
+    mut listener: ListenerConnection,
 ) {
     let mut reconnect_delay = INITIAL_LISTENER_RECONNECT_DELAY;
 
     loop {
         tokio::select! {
             _ = tx.closed() => return,
-            _ = &mut closed_rx => {}
+            _ = listener.task.join_next() => {}
         }
-
-        drop(client);
 
         loop {
             tokio::select! {
@@ -110,10 +114,13 @@ async fn run_reconnecting_listener(
                 _ = tokio::time::sleep(reconnect_delay) => {}
             }
 
-            match connect_listener(&config, &listen_sql, &tx).await {
-                Ok((new_client, new_closed_rx)) => {
-                    client = new_client;
-                    closed_rx = new_closed_rx;
+            let result = tokio::select! {
+                _ = tx.closed() => return,
+                result = connect_listener(&config, &listen_sql, &tx) => result
+            };
+            match result {
+                Ok(new_listener) => {
+                    listener = new_listener;
                     reconnect_delay = INITIAL_LISTENER_RECONNECT_DELAY;
                     break;
                 }

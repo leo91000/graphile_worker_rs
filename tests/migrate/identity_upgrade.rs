@@ -167,3 +167,47 @@ async fn retirement_marker_upgrade_preserves_existing_final_attempts() {
         assert!(jobs[0].locked_by.is_none());
     }).await;
 }
+
+#[tokio::test]
+async fn revision_23_preserves_an_existing_claim_and_invalidates_it_on_reclaim() {
+    with_test_db(|db| async move {
+        install_revision_20(&db, false).await;
+        for migration in &GRAPHILE_WORKER_MIGRATIONS[20..22] {
+            migration.execute(&db.database, "graphile_worker").await.unwrap();
+            query("INSERT INTO graphile_worker.migrations(id, breaking) VALUES ($1, false)")
+                .bind(migration.migration_number() as i32)
+                .execute(&db.test_pool).await.unwrap();
+        }
+        let when = time::OffsetDateTime::now_utc() + time::Duration::minutes(1);
+        db.add_job(
+            "old_claim",
+            json!({}),
+            graphile_worker::JobSpec { queue_name: Some("serial".into()), ..Default::default() },
+        ).await;
+        let tasks = graphile_worker::sql::task_identifiers::get_tasks_details(
+            &db.database, "graphile_worker", vec!["old_claim".into()],
+        ).await.unwrap();
+        let claim = || graphile_worker::sql::get_job::get_job(
+            &db.database, &tasks, "graphile_worker", "worker", &[], Some(when),
+        );
+        let old = claim().await.unwrap().unwrap();
+        assert_eq!(*old.claim_generation(), None);
+        let before = db.get_jobs().await;
+        migrate(&db.database, "graphile_worker").await.unwrap();
+        assert_eq!(db.get_jobs().await, before);
+
+        let release = |job| graphile_worker::sql::fail_job::single::fail_job_if_owned(
+            &db.database, job, "graphile_worker", "worker", "failed", None,
+        );
+        assert!(release(&old).await.unwrap());
+        query("SELECT graphile_worker.reschedule_jobs(array[$1]::bigint[], run_at => $2, attempts => 0)")
+            .bind(old.id()).bind(old.run_at()).execute(&db.test_pool).await.unwrap();
+        let current = claim().await.unwrap().unwrap();
+        assert_eq!(*current.claim_generation(), Some(1));
+        assert_eq!(old.attempts(), current.attempts());
+        assert_eq!(old.locked_at(), current.locked_at());
+        assert!(!release(&old).await.unwrap());
+        assert!(release(&current).await.unwrap());
+        assert!(db.get_job_queues().await.iter().all(|queue| queue.locked_by.is_none()));
+    }).await;
+}

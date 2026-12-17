@@ -51,4 +51,5 @@ tls-rustls = ["sqlx?/tls-rustls", "graphile_worker_postgres_tls?/tls-rustls"]
 
 [dev-dependencies]
 async-std.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "test-util"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time", "test-util"] }
+url.workspace = true

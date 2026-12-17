@@ -16,32 +16,35 @@ standard I/O error classification has no portable temporary DNS category.
 Batchers use bounded channels and apply the configured policy when persisting a
 batch. Failure batches retain per-job fallback after exhausting that policy.
 
-Both single and batched worker failure SQL match the job ID, worker ID and
-attempt number. A stale failure from an earlier attempt leaves the newer
-attempt's error, payload, schedule and ownership intact. Keyed replacement or
-removal can exhaust a running job without changing its schedule or ownership.
-The same owner may release that exhausted row after the key is cleared when
-the scheduled time still matches the keyed claim. An earlier failure already
-moved that time forward before another attempt could claim the job. The
-named-queue statement releases its queue only from rows changed by the guarded
-update in the same statement. The worker emits hooks and wakeups only for
-persisted failures. Batched SQL returns the input positions of changed rows
-so a skipped request in a mixed batch cannot produce either side effect.
+Revision 23 adds a per-job generation that advances when PostgreSQL assigns
+a lock. Failure writes match the job ID, worker ID and generation. An
+administrator can change attempts, max attempts or run time without changing
+ownership. The running handler can still release its job and named queue.
+A replay from an earlier claim cannot affect the current claim even if
+rescheduling reset the attempts and the two claims share the same timestamp.
+The statement releases only queues associated with changed rows. Batched SQL
+returns the input positions of those rows and workers use them to emit hooks
+and queue wakeups for persisted failures.
 
-An attempt number is a guard against ordinary reclaim after
-failure. Administrative attempt resets and explicit job returns can reuse an
-attempt number, so it is insufficient as a general claim identifier. Existing
-Local Queue return coordination continues to cover its own retries.
+Revision 23 initializes existing rows at generation zero and preserves their
+locks and the retirement markers from revision 22. A pre-upgrade snapshot
+without a generation can use the attempt check for a generation-zero row.
+Once a row has been claimed on revision 23, a failure needs the generation
+returned by the claim. Existing Local Queue return coordination continues to
+cover its own retries.
 
 Upstream [#668](https://github.com/graphile/worker/pull/668) makes Node client
-release idempotent while LISTEN is in flight. Rust drivers own their listener
-resources; the runner now selects shutdown before a pending initial
-subscription. Listener setup can be cancelled by dropping the future. Startup
-errors before shutdown still propagate through the existing worker error path.
+release idempotent while LISTEN is in flight. The Rust runner selects shutdown
+during initial subscription. Tokio-postgres owns each connection task through
+a join set and cancellation closes the socket, including during reconnect.
+SQLx subscribes in a dedicated one-connection pool's connection initialization
+callback, before handing the socket to `PgListener`. Cancellation during
+subscription drops the socket. The pool inherits PostgreSQL connection options
+and the acquisition timeout. Listener sessions obtain session defaults from
+those options. Closing the supplied worker pool ends the listener stream.
+Startup errors before shutdown still propagate through the worker error path.
 
 Upstream [#671](https://github.com/graphile/worker/pull/671) rejects several
 characters in configured schema names. Rust retains PostgreSQL identifier
 quoting and rejects the `$$` delimiter used by its packaged function bodies
-before migrating. The same guard protects direct revision execution. Existing
-migration files, revision numbers, PostgreSQL compatibility and MIT attribution
-are preserved.
+before migrating. The same guard protects direct revision execution. Existing migrations and the PostgreSQL 12 minimum are preserved.

@@ -238,7 +238,7 @@ async fn failure_batcher_falls_back_after_shutdown() {
     for has_queue in [false, true] {
         let schema = setup_schema(&pg_pool, "failure_fallback").await;
         let utils = crate::worker_utils::client::WorkerUtils::new(pg_pool.clone(), schema.clone());
-        let job = utils
+        utils
             .add_raw_job(
                 "failure_fallback_job",
                 serde_json::json!({}),
@@ -249,15 +249,25 @@ async fn failure_batcher_falls_back_after_shutdown() {
             )
             .await
             .expect("Failed to add failure fallback job");
-        let job_id = *job.id();
-        safe_query(format!(
-            "UPDATE {schema}._private_jobs SET locked_by = $1, locked_at = now() WHERE id = $2"
-        ))
-        .bind("worker")
-        .bind(job_id)
-        .execute(&pg_pool)
+        let tasks = graphile_worker_queries::task_identifiers::get_tasks_details(
+            &pg_pool,
+            &schema,
+            vec!["failure_fallback_job".into()],
+        )
         .await
-        .expect("Failed to lock failure fallback job");
+        .unwrap();
+        let job = graphile_worker_queries::get_job::get_job(
+            &pg_pool,
+            &tasks,
+            &schema,
+            "worker",
+            &[],
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("Failed to claim failure fallback job");
+        let job_id = *job.id();
         let hook_count = Arc::new(AtomicUsize::new(0));
 
         let wakeup = Arc::new(crate::queue_wakeup::QueueWakeup::default());
@@ -608,7 +618,7 @@ async fn stale_failure_in_mixed_batch_and_closed_fallback_is_silent() {
     .unwrap();
     assert_eq!(jobs.len(), 2);
     safe_query(format!(
-        "UPDATE {schema}._private_jobs SET attempts = attempts + 1 WHERE id = $1"
+        "UPDATE {schema}._private_jobs SET locked_at = locked_at + interval '1 second' WHERE id = $1"
     ))
     .bind(jobs[0].id())
     .execute(&pool)
