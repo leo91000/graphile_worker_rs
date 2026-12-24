@@ -4,11 +4,23 @@ use derive_builder::Builder;
 use getset::{Getters, MutGetters, Setters};
 use time::OffsetDateTime;
 
+/// How to schedule work when the job key already exists in this schema.
+///
+/// With [`Replace`](Self::Replace) or [`PreserveRunAt`](Self::PreserveRunAt),
+/// a locked or exhausted job loses its key and has no automatic retries left.
+/// A new row takes the key and the incoming payload and schedule. A running
+/// handler continues and can overlap with successive replacements. Set the
+/// same [`JobSpec::queue_name`] on every job that must run serially.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum JobKeyMode {
+    /// Update an available row, concatenating payloads if both are arrays.
     #[default]
     Replace,
+    /// Like [`Replace`](Self::Replace), keeping the old schedule only when
+    /// updating a row in place with zero attempts.
     PreserveRunAt,
+    /// Keep even locked or exhausted jobs, updating only revision and timestamp.
+    /// The new work may never run. Supported only for single inserts.
     UnsafeDedupe,
 }
 

@@ -104,8 +104,8 @@ otherwise available to the worker.
 
 ## Job Keys
 
-A `job_key` deduplicates jobs. Adding another available job with the same key
-updates the existing row instead of creating another row.
+A `job_key` identifies a job within the schema. Scheduling the same key again
+can update a pending job or create a replacement.
 
 ```rust,ignore
 use graphile_worker::{JobKeyMode, JobSpecBuilder};
@@ -122,13 +122,15 @@ The supported `JobKeyMode` values are:
 
 | Mode | Behavior |
 | --- | --- |
-| `Replace` | Replace the existing available job's queue, task, payload, `run_at`, `max_attempts`, priority, and flags. Reset attempts and clear the last error. |
+| `Replace` | Update the available job's queue, task, payload, `run_at`, `max_attempts`, priority and flags. Two array payloads concatenate. Reset attempts and clear the last error. |
 | `PreserveRunAt` | Replace the job, but keep the existing `run_at` when the existing job has not been attempted yet. |
 | `UnsafeDedupe` | If the key already exists, only increment the revision and update `updated_at`; the existing payload and timing are left in place. |
 
-For a keyed job that already exists but is no longer available, the database
-clears the old key and marks that old row as fully attempted before inserting
-the replacement.
+With `Replace` and `PreserveRunAt`, a locked or exhausted job gives up its
+key and has no automatic retries left. Its replacement can start when due
+even while the original handler is running. Use the same `queue_name` on
+every job that must run serially. See
+[locked job examples](../guides/scheduling-jobs.md#when-the-worker-already-holds-the-job).
 
 Batch scheduling supports `Replace` and `PreserveRunAt`. `UnsafeDedupe` is
 rejected for `add_jobs` and `add_raw_jobs`. In a batch, if any job uses

@@ -149,9 +149,10 @@ on the jobs table after inserting at least 10,000 jobs.
 
 ## Job Keys
 
-Set `JobSpec::job_key` to deduplicate work. Adding another job with the same key
-updates the existing job instead of creating another row. In the tested behavior,
-the later payload replaces the earlier payload and the job revision increments.
+Use `JobSpec::job_key` to update pending work. For example, scheduling this
+email twice before a worker claims it updates one row and increments its
+revision. Once a worker claims the job,
+[a replacement can run concurrently](./scheduling-jobs.md#when-the-worker-already-holds-the-job).
 
 ```rust,ignore
 use graphile_worker::{JobKeyMode, JobSpec};
@@ -171,13 +172,16 @@ utils
 ```
 
 `JobKeyMode::PreserveRunAt` keeps the existing scheduled time when the keyed job
-is updated. `JobKeyMode::Replace` replaces it with the new `run_at`.
+is updated in place with zero attempts. `JobKeyMode::Replace` uses the incoming
+`run_at`.
 `JobKeyMode::UnsafeDedupe` is supported for individual `add_job` and
 `add_raw_job` calls, but batch insertion rejects it. If a batch contains any
 `PreserveRunAt` job key mode, the batch insert applies preserve-run-at behavior
 uniformly.
 
-Cancel a keyed job with `remove_job`:
+Use `remove_job` to remove pending work by key. For a recently locked job,
+it clears the key and prevents automatic retries. It cannot interrupt a
+running handler or reach earlier jobs that already gave up the key.
 
 ```rust,ignore
 utils.remove_job("welcome-email:user-123").await?;
