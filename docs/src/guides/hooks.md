@@ -127,6 +127,11 @@ Run hooks observe or intercept jobs as they are fetched and executed.
 | `JobPermanentlyFail` | `job`, `worker_id`, `error` | observer |
 | `JobInterrupted` | `job`, `worker_id`, `reason` | observer |
 
+The worker chooses the failure hook and sets `will_retry` using the attempt
+count and limit at claim time. A [keyed replacement](./scheduling-jobs.md#when-the-worker-already-holds-the-job)
+can exhaust the old row's attempts while the handler runs. In that case
+`JobFail` can report `will_retry = true` even though the old row stays retired.
+
 `BeforeJobRun` can prevent a task handler from running:
 
 ```rust,ignore

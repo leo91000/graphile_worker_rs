@@ -214,10 +214,12 @@ history or rewrite existing ledger entries to make the numbers match.
 
 Rust revision 22 adds a private `_private_job_retirements` table to distinguish a replaced
 locked job from an ordinary job on its final attempt. Rust recovery returns both
-jobs' locks, but only restores an attempt for the ordinary job. The replacement
-retains its original job and queue locks until completion, failure or recovery,
-preserving named-queue serialization. Explicit `reschedule_jobs` calls clear the
-marker, allowing intentional administrative retries.
+jobs' locks, but only restores an attempt for the ordinary job. The worker keeps the
+original job and queue locks until completion, failure or recovery. A
+[replacement](../guides/scheduling-jobs.md#when-the-worker-already-holds-the-job)
+can run concurrently unless both jobs use the same named queue. Explicit
+`reschedule_jobs` calls clear the marker, allowing intentional administrative
+retries.
 
 Existing rows are not retroactively classified: replacement events before this
 revision cannot be inferred from the old schema without confusing legitimate

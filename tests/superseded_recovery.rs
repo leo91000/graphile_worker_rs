@@ -8,7 +8,7 @@ use graphile_worker::sql::{
     return_jobs::{batch::return_jobs, recovery::return_job_for_recovery},
     task_identifiers::get_tasks_details,
 };
-use graphile_worker::{Job, JobSpec};
+use graphile_worker::{Job, JobKeyMode, JobSpec};
 use serde_json::json;
 
 mod helpers;
@@ -111,6 +111,84 @@ async fn replaced_locked_jobs_stay_retired_and_release_their_queues() {
             }).await;
         }
     }
+}
+
+/// A key can move again before either of the earlier handlers has finished.
+#[tokio::test]
+async fn locked_key_replacements_can_overlap_without_reviving_previous_claims() {
+    helpers::with_test_db(|db| async move {
+        db.worker_utils().migrate().await.unwrap();
+        let now = time::macros::datetime!(2020-01-01 00:00 UTC);
+        let later = now + time::Duration::minutes(1);
+        let spec = |mode, run_at| JobSpec {
+            job_key: Some("key".into()),
+            job_key_mode: Some(mode),
+            max_attempts: Some(3),
+            run_at: Some(run_at),
+            ..Default::default()
+        };
+        db.add_job("task", json!([1]), spec(JobKeyMode::Replace, now))
+            .await;
+        let tasks = get_tasks_details(&db.database, "graphile_worker", vec!["task".into()])
+            .await
+            .unwrap();
+        let claim = |at| {
+            get_job(
+                &db.database,
+                &tasks,
+                "graphile_worker",
+                "owner",
+                &[],
+                Some(at),
+            )
+        };
+        let first = claim(now).await.unwrap().unwrap();
+
+        let duplicate = db
+            .add_job("task", json!([9]), spec(JobKeyMode::UnsafeDedupe, later))
+            .await;
+        assert_eq!(duplicate.id(), first.id());
+        assert_eq!(duplicate.revision(), &1);
+        assert_eq!(duplicate.payload(), first.payload());
+        assert_eq!(duplicate.run_at(), &now);
+        assert_eq!(duplicate.locked_by(), first.locked_by());
+        assert_eq!(db.get_jobs().await.len(), 1);
+
+        db.add_job("task", json!([2]), spec(JobKeyMode::PreserveRunAt, later))
+            .await;
+        assert!(claim(now).await.unwrap().is_none());
+        let second = claim(later).await.unwrap().unwrap();
+        assert_eq!(second.payload(), &json!([2]));
+        db.add_job("task", json!([3]), spec(JobKeyMode::Replace, later))
+            .await;
+        let third = claim(later).await.unwrap().unwrap();
+        assert_eq!(third.payload(), &json!([3]));
+
+        let rows = db.get_jobs().await;
+        assert_eq!(rows.len(), 3);
+        assert!(rows
+            .iter()
+            .all(|row| row.locked_by.as_deref() == Some("owner")));
+        for old in [&second, &first] {
+            let row = rows.iter().find(|row| row.id == *old.id()).unwrap();
+            assert!(row.key.is_none());
+            assert_eq!(row.attempts, row.max_attempts);
+            release(&db, old, "batch_fail").await;
+        }
+
+        let rows = db.get_jobs().await;
+        let current = rows.iter().find(|row| row.id == *third.id()).unwrap();
+        assert_eq!(current.key.as_deref(), Some("key"));
+        assert_eq!(current.locked_by.as_deref(), Some("owner"));
+        for old in [&first, &second] {
+            let row = rows.iter().find(|row| row.id == *old.id()).unwrap();
+            assert!(row.locked_by.is_none());
+            assert_eq!(row.last_error.as_deref(), Some("failed"));
+            assert!(!row.is_available);
+        }
+        release(&db, &third, "complete").await;
+    })
+    .await;
 }
 
 /// Distinguishes legitimate final attempts from explicitly retired jobs.

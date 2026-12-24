@@ -160,7 +160,7 @@ All `JobSpec` fields are optional. `JobSpec::default()` or
 | `queue_name` | Assigns the job to a named queue. |
 | `run_at` | Delays execution until the given `time::OffsetDateTime` instant. |
 | `max_attempts` | Sets the maximum number of attempts before the job is permanently failed. |
-| `job_key` | Deduplicates scheduled jobs with the same key. |
+| `job_key` | Identifies the job to update or replace within this schema. |
 | `job_key_mode` | Controls how an existing keyed job is handled. |
 | `priority` | Sets job priority. Lower numbers run sooner. |
 | `flags` | Stores string flags on the job for worker features and custom conventions. |
@@ -209,18 +209,44 @@ let spec = JobSpecBuilder::new()
 utils.add_job(RecalculateAccount { account_id: 42 }, spec).await?;
 ```
 
-The supported modes are:
+Keys are shared across tasks in a schema. Include the task name in the key
+if different tasks might use the same account ID. Once a job succeeds, its
+row disappears and a later call can reuse the key.
 
-| Mode | Behavior visible from the scheduler |
+| Mode | When the key matches an unlocked job with attempts left |
 | --- | --- |
-| `JobKeyMode::Replace` | Replaces the existing keyed job data. This is the default mode when a key is used. |
-| `JobKeyMode::PreserveRunAt` | Updates the keyed job and keeps its existing `run_at` only before the first attempt; retried jobs use the incoming time. |
-| `JobKeyMode::UnsafeDedupe` | Deduplicates without replacing the existing `run_at`; supported for single-job scheduling only. |
+| `JobKeyMode::Replace` (default) | Update the row with the incoming values, reset attempts and clear the last error. |
+| `JobKeyMode::PreserveRunAt` | Apply the same update, keeping the previous `run_at` only if attempts are zero. |
+| `JobKeyMode::UnsafeDedupe` | Keep the existing work and discard the incoming changes. Only the revision and `updated_at` change on the job. |
 
-When a keyed job is updated, the stored job is reused and its revision is
-incremented. If a keyed job is locked while a replacement is scheduled, the
-implementation retires the locked row for normal failure handling and keeps a
-single replacement row with the key.
+All three updates increment the revision. For `Replace` and `PreserveRunAt`,
+the incoming payload replaces the old one unless both are JSON arrays.
+Two arrays concatenate in order, so `[1, 2]` followed by `[3]` becomes
+`[1, 2, 3]`.
+
+### When the worker already holds the job
+
+**A job key alone allows overlapping executions.** A worker can hold a lock
+while running a handler or while the job waits in its local queue. With
+`Replace` or `PreserveRunAt`, PostgreSQL clears the locked row's key and
+sets its attempts to the maximum. The worker keeps its claim. A running
+handler continues, but a failure gets no automatic retry. Rust also
+[keeps the old job retired during recovery](../reference/compatibility.md#revision-22-and-replaced-jobs).
+
+The new row takes the key, incoming payload and incoming `run_at` in both
+modes. Even an exhausted, unlocked row gives up its key this way. Payloads
+from separate rows never merge.
+
+For example, while one worker recalculates account 42, another request can
+schedule a second calculation with the same key. As soon as that job is due,
+a free slot can claim it. If a third request arrives after that claim, all
+three calculations can overlap. To serialize them, give **every** calculation
+for that account the same [queue name](../concepts/scheduling.md#queues),
+such as `recalculate-account:42`.
+
+`UnsafeDedupe` also keeps the existing work when the row is locked or
+exhausted. It schedules no follow-up, so the worker may never see the new
+data. This mode is available only for single-job scheduling.
 
 ## Bulk Scheduling
 
@@ -286,20 +312,15 @@ retried by the worker until their attempt count reaches this limit.
 order, so lower values, including negative values, run before the default
 priority `0`.
 
-`flags` are stored as an array of strings. The scheduler does not interpret
-custom flag names while adding jobs; it passes them through to the database.
+Pass `flags` as a list of strings. PostgreSQL stores nonempty lists as a
+JSON object with each flag name mapped to `true`.
 
 For changing jobs after they have been scheduled, see
 [Job Management](./job-management.md).
 
-When replacing an unlocked keyed job, two JSON array payloads are concatenated:
-`[1, 2]` followed by `[3]` becomes `[1, 2, 3]`. If either payload is not an array,
-the incoming payload replaces the old one. `unsafe_dedupe` leaves the payload
-unchanged. `preserve_run_at` preserves the old time only before the first attempt;
-a retried job uses the incoming time.
-
-The job's `attempts` counts executions started, including the current execution.
-A handler sees `1` on its first run, while a newly scheduled, unclaimed job has
-`0`. Repeated insertion or registration of an existing task or named queue does
+A newly scheduled job starts with `attempts = 0`. Claiming the job increments
+that count, including when a worker prefetches it. Replacement can exhaust
+the old row's attempts even while its handler is still on the first attempt.
+Repeated insertion or registration of an existing task or named queue does
 not normally consume another task/queue identity. Concurrent first insertions
 may still consume identities through PostgreSQL conflict handling; gaps are valid.
