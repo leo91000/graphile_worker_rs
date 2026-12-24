@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/leo91000/graphile_worker_rs/compare/graphile_worker_job-v0.3.0...graphile_worker_job-v0.3.1) - 2026-12-24
+
+### Fixed
+
+- synchronize upstream PostgreSQL retry and shutdown behavior ([#591](https://github.com/leo91000/graphile_worker_rs/pull/591))
+
 ## [0.3.0](https://github.com/leo91000/graphile_worker_rs/compare/graphile_worker_job-v0.2.4...graphile_worker_job-v0.3.0) - 2026-11-23
 
 ### Other
