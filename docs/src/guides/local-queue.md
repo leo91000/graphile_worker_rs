@@ -163,9 +163,26 @@ Local Queue returns unclaimed cached jobs to PostgreSQL in two cases:
 - the queue TTL expires while jobs are still cached;
 - the worker shuts down and releases the local queue.
 
-Returning jobs is retried internally. Jobs that are already running are handled
-by the worker's normal shutdown behavior; the local queue release path is for
-jobs that were fetched into the local cache but not yet claimed by a handler.
+Only unclaimed jobs enter this return loop. Running handlers follow the
+worker's normal shutdown policy. The loop makes up to 20 attempts, even if
+[pooled SQL retries](../configuration/worker-options.md#sql-retries) are off.
+Enabling pooled retries can add more attempts inside each return.
+
+After TTL expiry, the latest database error determines the next delay.
+
+| Error | Initial delay | Cap before jitter |
+| --- | ---: | ---: |
+| Serialization failure, deadlock or idle session timeout | 50 ms | 5 s |
+| Lock unavailable | 50 ms | 120 s |
+| Database restart, connection limit or recognized network failure | 3 s | 120 s |
+
+The base delay grows by a factor of 1.5 after each retry. After capping, the
+worker randomly chooses between half and 1.5 times the result. For example,
+the first retry after a restart waits between 1.5 and 4.5 seconds.
+
+Shutdown cancels an outstanding TTL wait. Shutdown returns and unclassified
+errors use the existing 200 ms initial delay, 1.5 multiplier and 30 s cap,
+with a random wait between half and all of the capped delay.
 
 Claims being returned are kept separately from jobs available to handlers. If
 return retries fail or the return future is cancelled, a subsequent return or

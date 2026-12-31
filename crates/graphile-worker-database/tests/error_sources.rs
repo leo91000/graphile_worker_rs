@@ -99,6 +99,12 @@ async fn io_sources_preserve_native_causes_and_classify_only_acquisition_failure
             for error in [&error, &clone] {
                 assert_eq!(error.code(), if acquisition { code } else { None });
                 assert_eq!(error.is_connection_failure(), acquisition && code.is_some());
+                #[cfg(any(feature = "runtime-tokio", feature = "runtime-async-std"))]
+                assert_eq!(
+                    graphile_worker_database::SqlRetryPolicy::delay_for_idempotent_retry(error, 0)
+                        .is_some(),
+                    code.is_some()
+                );
                 assert_eq!(native_source::<io::Error>(error).kind(), kind);
                 assert_eq!(
                     native_source::<tokio_postgres::Error>(error).to_string(),

@@ -1,11 +1,12 @@
 use std::sync::atomic::Ordering;
 
-use graphile_worker_database::{Database, Schema};
+use graphile_worker_database::{Database, Schema, SqlRetryPolicy};
 use graphile_worker_job::Job;
 use graphile_worker_lifecycle_hooks::{LocalQueueMode, LocalQueueReturnJobsContext};
 use graphile_worker_runtime as runtime;
 use tracing::{debug, error, warn};
 
+use graphile_worker_queries::errors::GraphileWorkerError;
 use graphile_worker_queries::return_jobs::batch::return_jobs;
 
 use super::config::{calculate_retry_delay, RETURN_JOBS_RETRY_OPTIONS};
@@ -18,6 +19,7 @@ impl LocalQueue {
         jobs: &[Job],
         schema: &Schema,
         worker_id: &str,
+        mode: LocalQueueMode,
     ) -> Result<(), LocalQueueError> {
         let mut attempt = 0u32;
         loop {
@@ -31,7 +33,17 @@ impl LocalQueue {
                             attempt, e
                         )));
                     }
-                    let delay = calculate_retry_delay(attempt - 1, &RETURN_JOBS_RETRY_OPTIONS);
+                    // The pending-return permit prevents a same-worker reclaim
+                    // across retries. Keep shutdown on its shorter schedule.
+                    let delay = match (mode, &e) {
+                        (LocalQueueMode::TtlExpired, GraphileWorkerError::SqlError(error)) => {
+                            SqlRetryPolicy::delay_for_idempotent_retry(error, attempt - 1)
+                        }
+                        _ => None,
+                    }
+                    .unwrap_or_else(|| {
+                        calculate_retry_delay(attempt - 1, &RETURN_JOBS_RETRY_OPTIONS)
+                    });
                     warn!(
                         attempt,
                         max_attempts = RETURN_JOBS_RETRY_OPTIONS.max_attempts,
@@ -57,7 +69,7 @@ impl LocalQueue {
 
         debug!("LocalQueue TTL expired, returning jobs to database");
 
-        match self.return_cached_jobs().await {
+        match self.return_cached_jobs(LocalQueueMode::TtlExpired).await {
             Ok(()) => self.0.ttl_return_complete.store(true, Ordering::Release),
             Err(error) => {
                 error!(error = %error, "Failed to return jobs after TTL expiry (exhausted retries)");
@@ -66,7 +78,7 @@ impl LocalQueue {
     }
 
     /// Retains claims until their return succeeds, including if this future is cancelled.
-    async fn return_cached_jobs(&self) -> Result<(), LocalQueueError> {
+    async fn return_cached_jobs(&self, mode: LocalQueueMode) -> Result<(), LocalQueueError> {
         // Claims whose return may have committed must not reach a handler.
         // Keep them separately from the consumable cache. Their shared permit
         // prevents same-worker reclaims until the return succeeds, even if
@@ -85,6 +97,7 @@ impl LocalQueue {
             &pending.jobs,
             &self.0.schema,
             &self.0.worker_id,
+            mode,
         )
         .await?;
         let jobs_count = pending.jobs.len();
@@ -143,7 +156,7 @@ impl LocalQueue {
 
         debug!("LocalQueue releasing, returning jobs to database");
 
-        self.return_cached_jobs().await?;
+        self.return_cached_jobs(LocalQueueMode::Released).await?;
 
         *release_complete = true;
 
