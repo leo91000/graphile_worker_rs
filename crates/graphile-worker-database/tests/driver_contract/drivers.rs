@@ -587,3 +587,38 @@ async fn sqlx_listener_keeps_all_channels_when_release_resets_the_session() {
         pool.close().await;
     }
 }
+
+/// A closed native client has no SQLSTATE. Only a replay-safe caller gets a delay.
+#[cfg(feature = "driver-tokio-postgres")]
+#[tokio::test]
+async fn tokio_postgres_closed_client_retains_a_return_delay() {
+    let database = TokioPostgresDatabase::from_url(&database_url(), 2).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let client = database.pool().get().await.unwrap();
+        let observer = database.pool().get().await.unwrap();
+        let pid: i32 = client
+            .query_one("select pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let terminated: bool = observer
+            .query_one("select pg_terminate_backend($1)", &[&pid])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(terminated);
+        while !client.is_closed() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let native = client.simple_query("select 1").await.unwrap_err();
+        assert!(native.is_closed());
+        let error = DbError::from(native);
+        assert_eq!(error.code(), None);
+        assert!(!error.is_connection_failure());
+        let delay = graphile_worker_database::SqlRetryPolicy::delay_for_idempotent_retry(&error, 0)
+            .expect("closed client should use connection backoff");
+        assert!((Duration::from_millis(1500)..=Duration::from_millis(4500)).contains(&delay));
+    })
+    .await
+    .expect("native client did not observe the closed connection");
+}

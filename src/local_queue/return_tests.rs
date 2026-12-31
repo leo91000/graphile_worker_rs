@@ -15,6 +15,7 @@ use super::*;
 #[derive(Debug, Default)]
 struct ReturnDriver {
     fail: AtomicBool,
+    first_error: Option<&'static str>,
     block: AtomicBool,
     calls: AtomicUsize,
     fetch_calls: AtomicUsize,
@@ -33,7 +34,10 @@ impl DbExecutor for TestDriver {
     ) -> BoxFuture<'a, Result<u64, DbError>> {
         Box::pin(async move {
             assert!(sql.contains("_private_return_jobs"));
-            self.0.calls.fetch_add(1, Ordering::SeqCst);
+            let call = self.0.calls.fetch_add(1, Ordering::SeqCst);
+            if let (0, Some(code)) = (call, self.0.first_error) {
+                return Err(DbError::with_code("injected first return failure", code));
+            }
             if self.0.block.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
             }
@@ -114,6 +118,37 @@ async fn queue_with_claim(driver: Arc<ReturnDriver>) -> LocalQueue {
         .await
         .push_back(Job::builder().id(1).build());
     queue
+}
+
+/// The TTL loop selects a delay even with pooled SQL retries disabled.
+#[tokio::test(start_paused = true)]
+async fn ttl_return_backs_off_by_database_error() {
+    for (code, min_ms, max_ms) in [
+        ("40001", 25, 76),
+        ("57P03", 1500, 4501),
+        ("55P03", 25, 76),
+        ("57P01", 1500, 4501),
+        ("53300", 1500, 4501),
+        ("42601", 100, 201),
+    ] {
+        let driver = Arc::new(ReturnDriver {
+            first_error: Some(code),
+            ..Default::default()
+        });
+        let queue = queue_with_claim(driver.clone()).await;
+        let start = tokio::time::Instant::now();
+        queue.set_mode_ttl_expired().await;
+        let elapsed = start.elapsed();
+        assert!(
+            (Duration::from_millis(min_ms)..=Duration::from_millis(max_ms)).contains(&elapsed),
+            "{code} took {elapsed:?}"
+        );
+        assert_eq!(driver.calls.load(Ordering::SeqCst), 2);
+        assert!(queue.0.pending_returns.lock().await.jobs.is_empty());
+        assert!(queue.0.claims.try_fetch().is_some());
+        queue.release().await.unwrap();
+        assert_eq!(driver.calls.load(Ordering::SeqCst), 2);
+    }
 }
 
 /// Exhausts the real retry policy under virtual time, then retries through shutdown.
@@ -344,4 +379,51 @@ async fn cache_waiter_observes_shutdown_before_removing_the_claim() {
     assert_eq!(queue.0.job_queue.lock().await.len(), 1);
     queue.release().await.unwrap();
     assert_eq!(driver.calls.load(Ordering::SeqCst), 1);
+}
+
+/// Shutdown cancels the long restart timer and takes over the pending return.
+#[tokio::test(start_paused = true)]
+async fn release_interrupts_ttl_restart_delay() {
+    let driver = Arc::new(ReturnDriver {
+        first_error: Some("57P03"),
+        ..Default::default()
+    });
+    let queue = queue_with_claim(driver.clone()).await;
+    let ttl = queue.clone();
+    queue
+        .0
+        .ttl_timer_task
+        .replace_abort(runtime::spawn(async move {
+            ttl.set_mode_ttl_expired().await;
+        }));
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while driver.calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("TTL return did not start");
+    assert_eq!(driver.calls.load(Ordering::SeqCst), 1);
+    assert!(queue.0.claims.try_fetch().is_none());
+    tokio::time::timeout(Duration::from_secs(1), queue.release())
+        .await
+        .expect("shutdown must not wait for the restart backoff")
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert_eq!(driver.calls.load(Ordering::SeqCst), 2);
+    assert!(queue.0.claims.try_fetch().is_some());
+}
+
+/// Release keeps its existing bound even if PostgreSQL is starting up.
+#[tokio::test(start_paused = true)]
+async fn release_keeps_its_shorter_retry_schedule() {
+    let driver = Arc::new(ReturnDriver {
+        first_error: Some("57P03"),
+        ..Default::default()
+    });
+    let queue = queue_with_claim(driver.clone()).await;
+    let start = tokio::time::Instant::now();
+    queue.release().await.unwrap();
+    assert!((Duration::from_millis(100)..=Duration::from_millis(201)).contains(&start.elapsed()));
+    assert_eq!(driver.calls.load(Ordering::SeqCst), 2);
 }

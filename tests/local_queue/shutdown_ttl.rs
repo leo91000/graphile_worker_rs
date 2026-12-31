@@ -313,3 +313,97 @@ async fn release_waits_for_in_flight_fetch_and_other_releasers() {
     })
     .await;
 }
+
+/// Only the third return commits. No handler or pooled retry policy is involved.
+#[tokio::test]
+async fn ttl_retries_a_named_return_after_rolled_back_unlocks() {
+    use graphile_worker::local_queue::{LocalQueue, LocalQueueParams};
+    use graphile_worker::sql::task_identifiers::get_tasks_details;
+    use graphile_worker::LocalQueueReturnJobs;
+
+    with_test_db(|db| async move {
+        let utils = db.worker_utils();
+        utils.migrate().await.unwrap();
+        let job = utils
+            .add_job(
+                ShutdownJob { id: 1 },
+                JobSpec {
+                    queue_name: Some("ttl-retry".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let tasks = get_tasks_details(
+            &db.database,
+            "graphile_worker",
+            vec![ShutdownJob::IDENTIFIER.into()],
+        )
+        .await
+        .unwrap();
+        sqlx::raw_sql(
+            r#"
+            CREATE SEQUENCE return_calls;
+            CREATE FUNCTION fail_return() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF nextval('return_calls') <= 2 THEN
+                    RAISE EXCEPTION USING ERRCODE = '55P03', MESSAGE = 'temporary lock';
+                END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER retry_return BEFORE UPDATE ON graphile_worker._private_jobs
+              FOR EACH ROW WHEN (OLD.locked_by IS NOT NULL AND NEW.locked_by IS NULL)
+              EXECUTE FUNCTION fail_return();
+            "#,
+        )
+        .execute(&db.test_pool)
+        .await
+        .unwrap();
+
+        let mut hooks = HookRegistry::default();
+        let (returned, mut receipts) = tokio::sync::mpsc::unbounded_channel();
+        hooks.on(LocalQueueReturnJobs, move |ctx| {
+            let returned = returned.clone();
+            async move { returned.send(ctx.jobs_count).unwrap() }
+        });
+        let (job_signal_sender, _rx) = graphile_worker_runtime::channel(1);
+        let queue = LocalQueue::new(LocalQueueParams {
+            config: LocalQueueConfig::builder()
+                .size(2)
+                .ttl(Duration::from_millis(10))
+                .build(),
+            database: db.database.clone(),
+            schema: "graphile_worker".into(),
+            worker_id: "ttl-retry".into(),
+            task_details: tasks.into(),
+            poll_interval: Duration::from_secs(1),
+            continuous: true,
+            shutdown_signal: None,
+            hooks: Arc::new(hooks),
+            job_signal_sender,
+            use_local_time: false,
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert_eq!(receipts.recv().await, Some(1));
+            queue.release().await.unwrap();
+        })
+        .await
+        .expect("TTL recovery should finish before shutdown");
+        assert!(receipts.try_recv().is_err());
+        let calls: i64 = sqlx::query_scalar("SELECT last_value FROM return_calls")
+            .fetch_one(&db.test_pool)
+            .await
+            .unwrap();
+        assert_eq!(calls, 3);
+        let jobs = db.get_jobs().await;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, *job.id());
+        assert_eq!(jobs[0].attempts, 0);
+        assert!(jobs[0].locked_by.is_none() && jobs[0].locked_at.is_none());
+        let queues = db.get_job_queues().await;
+        assert_eq!(queues.len(), 1);
+        assert!(queues[0].locked_by.is_none() && queues[0].locked_at.is_none());
+    })
+    .await;
+}

@@ -58,8 +58,14 @@ impl DbError {
         self.connection_failure
     }
 
-    /// Classifies the I/O errors for which upstream retries connection acquisition.
-    #[cfg(any(feature = "driver-sqlx", feature = "driver-tokio-postgres", test))]
+    /// Classifies typed I/O causes independently of the execution phase.
+    #[cfg(any(
+        feature = "driver-sqlx",
+        feature = "driver-tokio-postgres",
+        feature = "runtime-tokio",
+        feature = "runtime-async-std",
+        test
+    ))]
     pub(crate) fn connection_io_code(
         error: &(dyn std::error::Error + 'static),
     ) -> Option<&'static str> {
@@ -76,6 +82,13 @@ impl DbError {
                     std::io::ErrorKind::TimedOut => return Some("ETIMEDOUT"),
                     _ => {}
                 }
+            }
+            #[cfg(feature = "driver-tokio-postgres")]
+            if error
+                .downcast_ref::<::tokio_postgres::Error>()
+                .is_some_and(|e| e.is_closed())
+            {
+                return Some("EOF");
             }
             source = error.source();
         }
@@ -103,7 +116,7 @@ impl DbError {
     }
 
     /// Attaches the native driver cause while keeping cloned errors associated with the same failure.
-    #[cfg(feature = "driver-tokio-postgres")]
+    #[cfg(any(feature = "driver-tokio-postgres", feature = "driver-sqlx"))]
     pub(crate) fn with_source(
         mut self,
         source: impl std::error::Error + Send + Sync + 'static,

@@ -70,7 +70,11 @@ impl From<sqlx::Error> for DbError {
             }
         }
 
-        DbError::new(error.to_string())
+        let diagnostic = DbError::new(error.to_string());
+        match error {
+            sqlx::Error::Io(source) => diagnostic.with_source(source),
+            _ => diagnostic,
+        }
     }
 }
 

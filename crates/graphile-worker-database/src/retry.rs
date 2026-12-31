@@ -55,15 +55,33 @@ impl SqlRetryPolicy {
 
     /// Never retries ambiguous execution-time disconnects.
     fn backoff(error: &DbError, previous_attempts: u32, jitter: f64) -> Option<Duration> {
-        let (minimum, maximum) = match error.code()? {
-            "40001" | "40P01" => (50.0, 5_000.0),
+        match error.code()? {
+            "40001" | "40P01" | "55P03" | "08001" | "53300" | "57P03" => {}
+            _ if error.is_connection_failure() => {}
+            _ => return None,
+        }
+        Self::classified_delay(error, previous_attempts, jitter)
+    }
+
+    /// Suggests a jittered delay for an independently replay-safe operation.
+    ///
+    /// The first retry uses zero previous retries. Returns `None` for unknown
+    /// errors. A delay can be returned even for a lost response after commit.
+    /// Callers must establish replay safety and enforce their own attempt limit.
+    /// For general pooled SQL use [`crate::Database::with_retry_policy`].
+    pub fn delay_for_idempotent_retry(error: &DbError, previous_retries: u32) -> Option<Duration> {
+        Self::classified_delay(error, previous_retries, rand::random())
+    }
+
+    fn classified_delay(error: &DbError, previous_attempts: u32, jitter: f64) -> Option<Duration> {
+        let code = error
+            .code()
+            .or_else(|| DbError::connection_io_code(error))?;
+        let (minimum, maximum) = match code {
+            "40001" | "40P01" | "57P05" => (50.0, 5_000.0),
             "55P03" => (50.0, 120_000.0),
-            "08001" | "53300" | "57P03" => (3000.0, 120_000.0),
-            "57P05" if error.is_connection_failure() => (50.0, 5_000.0),
-            "57P01" | "57P02" | "ECONNREFUSED" | "ECONNRESET" | "EHOSTUNREACH" | "ENETUNREACH"
-            | "EPIPE" | "EOF" | "ETIMEDOUT"
-                if error.is_connection_failure() =>
-            {
+            "08001" | "53300" | "57P03" | "57P01" | "57P02" | "EAI_AGAIN" | "ECONNREFUSED"
+            | "ECONNRESET" | "EHOSTUNREACH" | "ENETUNREACH" | "EPIPE" | "EOF" | "ETIMEDOUT" => {
                 (3000.0, 120_000.0)
             }
             _ => return None,

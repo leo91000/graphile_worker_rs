@@ -277,7 +277,12 @@ fn acquisition_classification_keeps_ambiguous_execution_errors_unmarked() {
         let error: DbError =
             ::sqlx::Error::Io(std::io::Error::from(std::io::ErrorKind::TimedOut)).into();
         assert!(!error.is_connection_failure());
+        assert_eq!(error.code(), None);
         assert!(SqlRetryPolicy::backoff(&error, 0, 0.5).is_none());
+        assert_eq!(
+            SqlRetryPolicy::classified_delay(&error, 0, 0.5),
+            Some(Duration::from_secs(3))
+        );
     }
     #[cfg(feature = "driver-tokio-postgres")]
     {
@@ -346,4 +351,26 @@ async fn one_attempt_and_unclassified_acquisition_errors_do_not_replay() {
         assert!(!error.is_connection_failure());
         assert_eq!(error.code(), None);
     }
+}
+
+/// Return timing can classify a lost reply without enabling pooled write replay.
+#[test]
+fn idempotent_delays_do_not_authorize_ambiguous_sql_retries() {
+    for code in ["57P01", "57P02", "ECONNRESET", "EPIPE", "EAI_AGAIN"] {
+        let error = DbError::with_code("connection fault", code);
+        assert!(SqlRetryPolicy::backoff(&error, 0, 0.5).is_none());
+        assert_eq!(
+            SqlRetryPolicy::classified_delay(&error, 1, 0.5),
+            Some(Duration::from_millis(4500))
+        );
+        assert_eq!(
+            SqlRetryPolicy::classified_delay(&error, 18, 1.0),
+            Some(Duration::from_secs(180))
+        );
+    }
+    assert!(SqlRetryPolicy::delay_for_idempotent_retry(
+        &DbError::new("Connection terminated unexpectedly"),
+        0
+    )
+    .is_none());
 }
