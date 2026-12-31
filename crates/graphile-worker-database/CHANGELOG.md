@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/leo91000/graphile_worker_rs/compare/graphile_worker_database-v0.3.0...graphile_worker_database-v0.3.1) - 2026-12-31
+
+### Added
+
+- synchronize migration hooks and PostgreSQL connections ([#588](https://github.com/leo91000/graphile_worker_rs/pull/588))
+
+### Fixed
+
+- apply PostgreSQL backoff when returning expired local queue jobs ([#594](https://github.com/leo91000/graphile_worker_rs/pull/594))
+- synchronize upstream PostgreSQL retry and shutdown behavior ([#591](https://github.com/leo91000/graphile_worker_rs/pull/591))
+
 ## [0.3.0](https://github.com/leo91000/graphile_worker_rs/compare/graphile_worker_database-v0.2.0...graphile_worker_database-v0.3.0) - 2026-11-23
 
 ### Added
