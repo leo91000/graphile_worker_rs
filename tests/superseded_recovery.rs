@@ -113,6 +113,47 @@ async fn replaced_locked_jobs_stay_retired_and_release_their_queues() {
     }
 }
 
+/// A worker swept as dead may still finish its handler after another worker
+/// has claimed the job.
+#[tokio::test]
+async fn late_completion_leaves_the_job_to_its_new_holder() {
+    for queue in [None, Some("serial".to_owned())] {
+        helpers::with_test_db(move |db| async move {
+            db.worker_utils().migrate().await.unwrap();
+            let spec = JobSpec {
+                queue_name: queue,
+                ..Default::default()
+            };
+            db.add_job("task", json!({}), spec).await;
+            let tasks = get_tasks_details(&db.database, "graphile_worker", vec!["task".into()])
+                .await
+                .unwrap();
+            let claim =
+                |worker| get_job(&db.database, &tasks, "graphile_worker", worker, &[], None);
+            let first = claim("owner").await.unwrap().unwrap();
+            release(&db, &first, "sweep").await;
+            let second = claim("other").await.unwrap().unwrap();
+            assert_eq!(second.id(), first.id());
+
+            release(&db, &first, "complete").await;
+            let rows = db.get_jobs().await;
+            assert_eq!(rows.len(), 1, "the new holder still runs the job");
+            assert_eq!(rows[0].locked_by.as_deref(), Some("other"));
+
+            complete_job(&db.database, &second, "other", "graphile_worker")
+                .await
+                .unwrap();
+            assert!(db.get_jobs().await.is_empty());
+            assert!(db
+                .get_job_queues()
+                .await
+                .iter()
+                .all(|queue| queue.locked_by.is_none()));
+        })
+        .await;
+    }
+}
+
 /// A key can move again before either of the earlier handlers has finished.
 #[tokio::test]
 async fn locked_key_replacements_can_overlap_without_reviving_previous_claims() {

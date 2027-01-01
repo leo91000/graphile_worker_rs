@@ -51,6 +51,16 @@ async fn drop_schema(pg_pool: &PgPool, schema: &str) {
         .expect("Failed to drop fallback test schema");
 }
 
+async fn lock_jobs(pg_pool: &PgPool, schema: &str, worker_id: &str) {
+    safe_query(format!(
+        "UPDATE {schema}._private_jobs SET locked_by=$1, locked_at=now()"
+    ))
+    .bind(worker_id.to_owned())
+    .execute(pg_pool)
+    .await
+    .expect("Failed to lock fallback test jobs");
+}
+
 fn completion_hooks(counter: Arc<AtomicUsize>) -> Arc<HookRegistry> {
     let mut hooks = HookRegistry::new();
     hooks.on(JobComplete, move |_ctx| {
@@ -98,6 +108,7 @@ async fn completion_batcher_falls_back_after_shutdown() {
             .await
             .expect("Failed to add completion fallback job");
         let job_id = *job.id();
+        lock_jobs(&pg_pool, &schema, "worker").await;
         if has_queue {
             safe_query(format!(
                 "UPDATE {schema}._private_job_queues SET locked_by='worker', locked_at=now()"
@@ -177,6 +188,7 @@ async fn completion_batcher_acknowledges_enqueue_before_persistence() {
         .await
         .unwrap();
     let job_id = *job.id();
+    lock_jobs(&pg_pool, &schema, "worker").await;
     let completed = Arc::new(AtomicUsize::new(0));
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let shutdown_signal = async move {
@@ -225,6 +237,73 @@ async fn completion_batcher_acknowledges_enqueue_before_persistence() {
     .unwrap();
     assert_eq!(remaining.0, 0);
     drop_schema(&pg_pool, &schema).await;
+    pg_pool.close().await;
+}
+
+#[tokio::test]
+/// Neither a batch nor the direct fallback deletes a job another worker holds.
+async fn completion_batcher_keeps_jobs_of_another_worker() {
+    let Some(pg_pool) = database_pool() else {
+        return;
+    };
+    for (has_queue, direct) in [(false, false), (false, true), (true, false), (true, true)] {
+        let schema = setup_schema(&pg_pool, "completion_other_holder").await;
+        let utils = crate::worker_utils::client::WorkerUtils::new(pg_pool.clone(), schema.clone());
+        let job = utils
+            .add_raw_job(
+                "completion_other_holder_job",
+                serde_json::json!({}),
+                crate::JobSpec {
+                    queue_name: has_queue.then(|| "completion_other_holder_queue".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        lock_jobs(&pg_pool, &schema, "other").await;
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let batcher = CompletionBatcher::new(
+            Duration::from_secs(60),
+            pg_pool.clone(),
+            schema.clone(),
+            "worker".into(),
+            Arc::new(HookRegistry::new()),
+            async move {
+                let _ = shutdown_rx.await;
+            }
+            .boxed()
+            .shared(),
+            Default::default(),
+        );
+        let request = CompletionRequest {
+            job_id: *job.id(),
+            has_queue,
+            job: Arc::new(job),
+            duration: Duration::ZERO,
+        };
+        if direct {
+            shutdown_tx.send(()).unwrap();
+            batcher.await_shutdown().await;
+            batcher.complete(request).await.unwrap();
+        } else {
+            batcher.complete(request).await.unwrap();
+            shutdown_tx.send(()).unwrap();
+            batcher.await_shutdown().await;
+        }
+
+        let holders: Vec<(Option<String>,)> =
+            safe_query_as(format!("SELECT locked_by FROM {schema}._private_jobs"))
+                .fetch_all(&pg_pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            holders,
+            [(Some("other".to_owned()),)],
+            "has_queue={has_queue}, direct={direct}"
+        );
+        drop_schema(&pg_pool, &schema).await;
+    }
     pg_pool.close().await;
 }
 

@@ -179,9 +179,10 @@ treated as aborted and goes through the recovery release path.
 
 ## Completion and Failure
 
-Successful jobs are completed by deleting the job row. If the job belongs to a
-queue, completion also clears `locked_by` and `locked_at` on the queue row, but
-only when that queue is locked by the same worker id.
+Successful jobs are completed by deleting the job row, if it is still locked by
+the same worker id. If the job belongs to a queue, completion also clears
+`locked_by` and `locked_at` on the queue row, but only when that queue is locked
+by the same worker id.
 
 Failed jobs are updated instead of deleted:
 

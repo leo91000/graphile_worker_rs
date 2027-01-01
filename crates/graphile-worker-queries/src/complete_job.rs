@@ -5,6 +5,10 @@ use crate::errors::GraphileWorkerError;
 
 use graphile_worker_job::Job;
 
+/// Deletes a finished job and releases its queue.
+///
+/// Does nothing when `worker_id` no longer holds the job, for example because
+/// it was recovered and another worker claimed it.
 #[tracing::instrument(skip_all, err, fields(otel.kind="client", db.system="postgresql"))]
 pub async fn complete_job(
     mut executor: impl DbExecutorArg,
@@ -21,7 +25,7 @@ pub async fn complete_job(
             r#"
                 with j as (
                     delete from {jobs} as jobs
-                    where id = $1::bigint
+                    where id = $1::bigint and locked_by = $2::text
                     returning *
                 )
                 update {job_queues} as job_queues
@@ -45,12 +49,19 @@ pub async fn complete_job(
         let sql = format!(
             r#"
                 delete from {jobs}
-                where id = $1::bigint;
+                where id = $1::bigint and locked_by = $2::text;
             "#
         );
 
         executor
-            .execute(&sql, vec![DbValue::I64(*job.id())].into())
+            .execute(
+                &sql,
+                vec![
+                    DbValue::I64(*job.id()),
+                    DbValue::Text(worker_id.to_string()),
+                ]
+                .into(),
+            )
             .await?;
     }
 

@@ -21,7 +21,7 @@ pub(super) async fn complete_jobs_with_queues(
         r#"
             WITH j AS (
                 DELETE FROM {jobs}
-                WHERE id = ANY($1::bigint[])
+                WHERE id = ANY($1::bigint[]) AND locked_by = $2::text
                 RETURNING *
             )
             UPDATE {job_queues} AS job_queues
@@ -62,7 +62,7 @@ pub(super) async fn complete_one_job_with_queue(
         r#"
             WITH j AS (
                 DELETE FROM {jobs}
-                WHERE id = $1
+                WHERE id = $1 AND locked_by = $2::text
                 RETURNING *
             )
             UPDATE {job_queues} AS job_queues
