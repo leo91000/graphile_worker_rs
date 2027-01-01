@@ -46,8 +46,13 @@ pub(super) async fn complete_batch(
             with_queue_ids,
         )
         .await,
-        without_queue_succeeded: complete_jobs_without_queues(database, schema, without_queue_ids)
-            .await,
+        without_queue_succeeded: complete_jobs_without_queues(
+            database,
+            schema,
+            worker_id,
+            without_queue_ids,
+        )
+        .await,
     }
 }
 
@@ -61,5 +66,5 @@ pub(super) async fn complete_job_direct(
         return complete_one_job_with_queue(req, database, schema, worker_id).await;
     }
 
-    complete_one_job_without_queue(req, database, schema).await
+    complete_one_job_without_queue(req, database, schema, worker_id).await
 }

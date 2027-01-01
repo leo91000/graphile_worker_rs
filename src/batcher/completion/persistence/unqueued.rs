@@ -8,6 +8,7 @@ use super::super::CompletionRequest;
 pub(super) async fn complete_jobs_without_queues(
     database: &Database,
     schema: &Schema,
+    worker_id: &str,
     job_ids: Vec<i64>,
 ) -> bool {
     if job_ids.is_empty() {
@@ -18,12 +19,19 @@ pub(super) async fn complete_jobs_without_queues(
     let sql = formatdoc!(
         r#"
             DELETE FROM {jobs}
-            WHERE id = ANY($1::bigint[])
+            WHERE id = ANY($1::bigint[]) AND locked_by = $2::text
         "#
     );
 
     match database
-        .execute(&sql, vec![DbValue::I64Array(job_ids)].into())
+        .execute(
+            &sql,
+            vec![
+                DbValue::I64Array(job_ids),
+                DbValue::Text(worker_id.to_string()),
+            ]
+            .into(),
+        )
         .await
     {
         Ok(_) => true,
@@ -38,17 +46,25 @@ pub(super) async fn complete_one_job_without_queue(
     req: &CompletionRequest,
     database: &Database,
     schema: &Schema,
+    worker_id: &str,
 ) -> Result<()> {
     let jobs = schema.private_table("jobs");
     let sql = formatdoc!(
         r#"
             DELETE FROM {jobs}
-            WHERE id = $1
+            WHERE id = $1 AND locked_by = $2::text
         "#
     );
 
     if let Err(error) = database
-        .execute(&sql, vec![DbValue::I64(req.job_id)].into())
+        .execute(
+            &sql,
+            vec![
+                DbValue::I64(req.job_id),
+                DbValue::Text(worker_id.to_string()),
+            ]
+            .into(),
+        )
         .await
     {
         error!(
